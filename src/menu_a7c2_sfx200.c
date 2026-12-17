@@ -2632,34 +2632,15 @@ static int og_is_movie_or_rec(void)
 
 static void og_toggle(volatile struct a7c2_state *s, uint32_t now, uint32_t mode)
 {
-    if (s->og_req) return;   /* 已有请求在排队：忽略连点 */
-    if (!s->og_on && mode && og_is_movie_or_rec()) {
-        /* 明确提示“先切拍照”，不再把致命热改排进 tick */
-        s->og_err = 5u;
-        s->og_arm_ms = 0u;
-        s->og_pend_mode = 0u;
-        return;
-    }
-    if (s->og_on) {
-        s->og_req = 2u;
-        s->og_req_mode = s->og_mode ? s->og_mode : 1u;
-        s->og_arm_ms = 0u;
-        s->og_pend_mode = 0u;
-        return;
-    }
-    if (s->og_arm_ms == 0u || (uint32_t)(now - s->og_arm_ms) > 8000u ||
-        s->og_pend_mode != mode) {
-        s->og_arm_ms = now ? now : 1u;
-        s->og_pend_mode = mode;
-        s->og_err = 0u;
-        return;
-    }
+    /* v32：OpenGate 在 A7C 2.00 上只能做运行期热改，会破坏 sensor/ISP/编码器对齐状态
+     * 并触发看门狗重启；4K/1080p 两个入口已整体禁用，点击只清状态，不排队任何热改。 */
+    (void)now;
+    (void)mode;
+    s->og_req = 0u;
+    s->og_req_mode = 0u;
     s->og_arm_ms = 0u;
     s->og_pend_mode = 0u;
-    /* v19: 重活不在触摸回调里做，交给下一 tick 的固定安全点；
-     * 这样点按抬起的那一帧 UI 不被 /dev/mem 扫描卡死，也避免触摸状态机错位。*/
-    s->og_req = 1u;
-    s->og_req_mode = mode;
+    s->og_err = 0u;
 }
 
 /* ---- 列表页渲染：一格 = 名称 + 值 ---- */
@@ -2696,6 +2677,7 @@ static const unsigned char *val_color(const char *v)
     if (v[0] == 'O' && v[1] == 'N') return C_OK;
     if (v[0] == 'O' && v[1] == 'F') return C_DIM;
     if (v[0] == 'E' && v[1] >= '1' && v[1] <= '8') return C_ERR;
+    if ((unsigned char)v[0] == 0xE7 && (unsigned char)v[1] == 0xA6 && (unsigned char)v[2] == 0x81) return C_DIM;  /* v32: 禁用 */
     if ((unsigned char)v[0] == 0xE5 && (unsigned char)v[1] == 0x85 && (unsigned char)v[2] == 0x88) return C_ERR;  /* 先切拍照 */
     if ((unsigned char)v[0] == 0xE5 && (unsigned char)v[1] == 0x85 && (unsigned char)v[2] == 0xB3 &&
         (unsigned char)v[3] == 0xE9 && (unsigned char)v[4] == 0x97 && (unsigned char)v[5] == 0xAD) return C_WARN; /* 关闭中 */
@@ -2788,25 +2770,10 @@ static uint32_t vpg_cycle(uint32_t cur, int dir)
 
 static const char *og_row_val(volatile struct a7c2_state *s, uint32_t mode)
 {
-    if (s->og_req == 1u && s->og_req_mode == mode) return "\xe5\xba\x94\xe7\x94\xa8\xe4\xb8\xad";
-    if (s->og_req == 2u) return "\xe5\x85\xb3\xe9\x97\xad\xe4\xb8\xad";
-    if (s->og_on == 1u)
-        return (s->og_mode == mode) ? "\xe5\xbc\x80" : "\xe5\x85\xb3";
-    if (s->og_err) {
-        uint32_t e = s->og_err;
-        if (e == 1u) return "E1";
-        if (e == 2u) return "E2";
-        if (e == 3u) return "E3";
-        if (e == 4u) return "E4";
-        if (e == 5u) return "\xe5\x85\x88\xe5\x88\x87\xe6\x8b\x8d\xe7\x85\xa7";  /* v24: 先切拍照 */
-        if (e == 6u) return "E6";
-        if (e == 7u) return "E7";
-        if (e == 8u) return "E8";
-        return "ERR";
-    }
-    if (s->og_arm_ms && (uint32_t)((s->frame_now_ms ? s->frame_now_ms : now_ms()) - s->og_arm_ms) <= 8000u)
-        return (s->og_pend_mode == mode) ? "\xe5\x86\x8d\xe7\x82\xb9\xe7\xa1\xae\xe8\xae\xa4" : "\xe5\x85\xb3";
-    return "\xe5\x85\xb3";
+    /* v32：入口固定显示“禁用”，不随 og_req/og_err 变化，避免误以为还能执行。 */
+    (void)s;
+    (void)mode;
+    return "\xe7\xa6\x81\xe7\x94\xa8";
 }
 
 static const char *dcv_val_str(volatile struct a7c2_state *s)
@@ -4260,10 +4227,18 @@ static void a7c2_tick(void *self) {
     /* Keep old menu hidden at GPU level while MenuA7C2 is active */
     a7c2_hide_old_menu(s, menu, 1);
 
-    /* ---- v19: OpenGate 补丁在 tick 安全点执行（不在触摸/按键回调内阻塞）---- */
+    /* ---- v19: OpenGate 补丁在 tick 安全点执行（不在触摸/按键回调内阻塞）----
+     * v32：入口已禁用；这里只清掉任何遗留请求，绝不再调用 og_apply 热改 av-cam。*/
     if (s->og_req) {
-        uint32_t rq = s->og_req;
-        uint32_t rm = s->og_req_mode;
+        s->og_req = 0u;
+        s->og_req_mode = 0u;
+        s->og_arm_ms = 0u;
+        s->og_pend_mode = 0u;
+        s->og_err = 0u;
+    }
+    if (0) {
+        uint32_t rq = 0u;
+        uint32_t rm = 0u;
         s->og_req = 0u;
         s->og_reopen_at = 0u;
         s->og_reopen_tries = 0u;
@@ -5016,7 +4991,7 @@ int a7c2_life(int on) {
             if (s->k6_on) { (void)k6_apply(0); s->k6_on = 0u; }
             if (s->dcv_on) { char o[3]; dcv_apply(0, o); s->dcv_on = 0u; }
             if (s->nr_active) { (void)nr_set(s, 0); s->nr_off = 0u; }
-            if (s->og_on) { (void)og_apply(0, (int)(s->og_mode ? s->og_mode : 1u)); s->og_on = 0u; }
+            s->og_on = 0u; /* v32: 禁用 OpenGate，卸载时不再调用热改还原 */
             s->og_arm_ms = 0u; s->og_err = 0u; s->og_guard_pa = 0u;
             s->og_pend_mode = 0u; s->og_mode = 0u; s->og_hd_n = 0u; s->og_hd_pair_n = 0u;
             s->og_req = 0u; s->og_req_mode = 0u;

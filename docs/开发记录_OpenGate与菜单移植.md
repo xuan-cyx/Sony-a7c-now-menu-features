@@ -258,3 +258,17 @@ v16 改动：
 - 尺寸检查：`sizeof(struct a7c2_state)=0x13034 (77,876 B) ≤ 81,920 B`；新增字段全部位于现有 `__smod_bss` 内，无 `.data`、无新增 hook、无新增外部符号（链接重定位表与 v30 同一组目标）。
 
 **构建与落盘**：`python tools\build_p200_menu.py` 成功，`validate_payload.py artifacts\MenuA7C2_200.mod` 通过；成品 56,476 B，code 55,792 B，bss 81,920 B，hooks=1，SHA256 `EB6ABBAAC55FCEDFBEE186E4FAFB151B4EFA4E6AA58A2DF17F6C7667AF91DC5C`；已写入 `H:\mods\MenuA7C2_200.mod`，`Write-VolumeCache -DriveLetter H` 后回读哈希一致。源码备份 `work\menu_a7c2_sfx200_v31.c`，mod 备份 `work\MenuA7C2_200_v31_backup.mod`。
+
+## v32 禁用 OpenGate 4K / 1080p 入口（2026-12-17）
+
+用户上机复核 v31：OpenGate 4K 与 1080p 仍会重启。结论是运行期通过 `/dev/mem` 热改 av-cam sensor timing/HD 描述符无法保证与 ISP/编码器/EVF 已初始化管线一致，看门狗复位属于硬件级限制，菜单 mod 不能安全暂停/重初始化整条管线；在 A7C FW 2.00 上继续尝试热改没有稳定路径。用户要求把两个入口改为界面显示“禁用”，点击不再触发重启。
+
+**v32 改动**：
+
+- `og_row_val()` 恒返回 UTF-8 “禁用”（`\xe7\xa6\x81\xe7\x94\xa8`），不再输出 `开/关/E5/再点确认/应用中` 等状态；`val_color()` 识别“禁”开头（E7 A6 81）返回 `C_DIM`，在插件页「Cine扩展」与快捷 Fn 面板中均显示灰色禁用。
+- `og_toggle()` 改为只清零 `og_req/og_req_mode/og_arm_ms/og_pend_mode/og_err` 后立即返回，不再安排延迟请求；触摸、方向键/OK、Fn 面板触摸与硬件 OK 均走此函数，行为统一为无操作。
+- `a7c2_tick()` 中的 OpenGate 执行段源码保留但用 `if (0)` 旁路（仅编译器死代码，不参与运行），实际 `if (s->og_req)` 只负责清零遗留字段，绝不调用 `og_apply()`；`a7c2_life(0)` 卸载也不再调用 `og_apply()`。
+- 链接结果：`og_apply()` 及独占辅助函数因无有效引用被裁剪，成品 49,268 B（code 48,600 B，bss 81,920 B，hooks=1），比 v31 小 7,208 B；`validate_payload.py` 通过，无新增 hook/重定位组。
+- SHA256：`330487687cf19d2a2b0ae0bd703fb020bbd5fe7aa5f8eedc3c36f5d75816eac7`；已写入 `H:\mods\MenuA7C2_200.mod`、刷新卷缓存并回读一致。源码备份 `work\menu_a7c2_sfx200_v32.c`，mod 备份 `work\MenuA7C2_200_v32_backup.mod`。
+
+**素材复核（C0454.MP4）**：从 `H:\PRIVATE\M4ROOT\CLIP\C0454.MP4` 与同名 XML 读取，1920×1080、59.94p、AVC High 8-bit 4:2:0、约 54.4 Mbps（视频轨），编码正常、无 10-bit 4:2:2。该素材在低光室内、手持且合焦偏软，单凭容器/样本无法严格证明 6K→1080 超采样是否生效（6K-1080 补丁只切换内部 YC/APL0 路径，不写入文件元数据）。若需确证，需要固定机位、同一场景/曝光/焦距，分别关闭/开启 `6K-1080超采` 录制 1080p60，对细密纹理（报纸/网格/砖缝）做 A/B 对比。

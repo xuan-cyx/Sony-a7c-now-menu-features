@@ -236,3 +236,25 @@ v16 改动：
   - 其余功能键（AF-ON、AEL、AF/MF、C1/C2、Delete、MOVIE、镜头自定义 Fn 等）菜单内全部吞掉禁用；`0x15010xxx` 之外模式拨盘/快门/电源仍放行给原生；
   - 状态尾部新增 `pending_play/play_phase/play_at_ms/last_var_ms`（BSS 静态断言通过）。
 - 构建：`MenuA7C2_200.mod` 55,272 B，code 54,556 B，bss 81,920 B，hooks=1；sha256 `B4CA4F9BBB31A1C527FE0FF420C3ACB3E3787D5FF061F0C525542EAA58982E21`；`validate_payload.py` 通过；已写入 `H:\mods\MenuA7C2_200.mod` 并回读一致。源码备份 `work\menu_a7c2_sfx200_v30.c`，mod 备份 `work\MenuA7C2_200_v30_backup.mod`。
+
+## v31 交互体感优化：绘制缓存 / 文本缓存 / 取消冷却锁（2026-12-17）
+
+用户验收 v30 功能正常后，要求继续优化新菜单的交互体感，尽量降低延迟与卡顿。
+
+**性能根因定位**：
+
+1. `a7c2_draw()` 每次重绘都无条件重设 78 个面板和 33 个标签的位置/尺寸/颜色/描边/缩放，并调用 `show` 文字 setter；移动一次选中行也要发出数百次跨库 FFI，并触发原生控件反复布局，导致掉帧和拖影感。
+2. `set_label_from_src()` 每次重绘都调用 `FN_LABEL_SET_RESID`（`GEN_Label::setText(rid)`）。由 v30 反汇编确认该调用会释放并清空 `dst+0x2d8` 的 `VariantInfoArray`，随后 `!dvp` 分支又立刻深拷贝变体（`setVariantInfo`），于是 7 个值标签每次重绘都在做堆分配/深拷贝，150ms 节流实际上被 `!dvp` 绕过；此外每个标签还每帧调用 `now_ms()`（`clock_gettime` 系统调用）。
+3. `a7c2_tick()` 在每帧绘制后写 `cooldown_until = now + 20~30ms`，冷却期内直接 `return`，导致约 1~2 个帧周期的触摸轮询/确认补刷被整段跳过——快速连点、滑动起步和抬手后的下一次点击都会发木甚至丢失。
+4. 对焦包围页滑杆拖动时 `apply_slider` 即使数值没变也置 `need_redraw=1`，在 125Hz tick 上限下连续全量重绘。
+
+**v31 改动**：
+
+- 在 `struct a7c2_state` 尾部新增 5 组面板缓存（`pnl_xy/pnl_wh/pnl_fill/pnl_edge/pnl_ew`）和 5 组标签缓存（`lbl_xy/lbl_szw/lbl_szh/lbl_scale/lbl_tint`），以及 `lbl_txt_sig[33]`、`drag_draw_ms`、`frame_now_ms`。`place_panel` / `style_panel` / `place_label_scaled` 改为按控件缓冲区地址定位索引；属性与缓存一致就直接跳过对应原生 setter。首次挂接、新建控件后把缓存置 `0xFFFFFFFF` 强制首帧全量写入。
+- 新增 `label_set_text(s, dst, text)`：对短 UTF-8 文本做 FNV 哈希并加高两位类型标记缓存到 `lbl_txt_sig`；文本相同直接返回，不再调用 `GEN_Label::setTextDirect`。`set_label_from_src` / `set_label_rid` 共用同一缓存：rid 未变时跳过 `setText(rid)`；rid 变化才更新标签并清 `lbl_var_sig`。值标签变体检查仅在 rid 变化、`dvp==0`、或 `frame_now_ms - last_var_ms ≥ 150ms` 时进行，签名相同不调用 `setVariantInfo`。所有原直接 `FN_LABEL_SET_TEXT` 调用统一改为 `label_set_text`，保证缓存一致。
+- 删除 tick 中冷却期 `return` 块（保留 `cooldown_until` 字段以兼容旧状态，进入该段立即清 0）。触摸状态机继续用 `touching/pressed_hit/touch_cancelled` 去重。
+- `apply_slider` 改为返回 `int changed`；拖动中只在变化且距 `drag_draw_ms` ≥30ms 时重绘，默认按下立即绘一次，松手按保存的最后横坐标补最终值并刷新。松手检测增加 `was_dm == 3` 分支。
+- tick 每次有效执行时把 `now` 写入 `s->frame_now_ms`（OpenGate 扫描后刷新时间点也同步更新）；`set_label_from_src` / `og_row_val` / 底栏提示判断优先使用该缓存，仅在为 0 时回退 `now_ms()`。
+- 尺寸检查：`sizeof(struct a7c2_state)=0x13034 (77,876 B) ≤ 81,920 B`；新增字段全部位于现有 `__smod_bss` 内，无 `.data`、无新增 hook、无新增外部符号（链接重定位表与 v30 同一组目标）。
+
+**构建与落盘**：`python tools\build_p200_menu.py` 成功，`validate_payload.py artifacts\MenuA7C2_200.mod` 通过；成品 56,476 B，code 55,792 B，bss 81,920 B，hooks=1，SHA256 `EB6ABBAAC55FCEDFBEE186E4FAFB151B4EFA4E6AA58A2DF17F6C7667AF91DC5C`；已写入 `H:\mods\MenuA7C2_200.mod`，`Write-VolumeCache -DriveLetter H` 后回读哈希一致。源码备份 `work\menu_a7c2_sfx200_v31.c`，mod 备份 `work\MenuA7C2_200_v31_backup.mod`。

@@ -356,6 +356,20 @@ struct a7c2_state {
     uint32_t play_phase;      /* 1 = 等待注入原生 Play */
     uint32_t play_at_ms;      /* 注入 Play 的时间点 */
     uint32_t last_var_ms;     /* 上一次 variant 深拷贝时间（节流） */
+    /* ---- v31：交互体感优化（绘制缓存 / 文本缓存 / 拖动节流 / 去除冷却锁）---- */
+    uint32_t pnl_xy[A7C2_NUM_PANELS];      /* 上次 setPos 的 x,y（int16 打包） */
+    uint32_t pnl_wh[A7C2_NUM_PANELS];      /* 上次 setSize 的 w,h（int16 打包） */
+    uint32_t pnl_fill[A7C2_NUM_PANELS];    /* 上次填充色指针 */
+    uint32_t pnl_edge[A7C2_NUM_PANELS];    /* 上次描边色指针 */
+    uint32_t pnl_ew[A7C2_NUM_PANELS];      /* 上次描边宽度 float 位模式 */
+    uint32_t lbl_xy[A7C2_NUM_LABELS];      /* 上次 setPos 的 x,y（int16 打包） */
+    uint32_t lbl_szw[A7C2_NUM_LABELS];     /* 上次 setSize 的宽 float 位模式 */
+    uint32_t lbl_szh[A7C2_NUM_LABELS];     /* 上次 setSize 的高 float 位模式 */
+    uint32_t lbl_scale[A7C2_NUM_LABELS];   /* 上次 setScale 的 float 位模式 */
+    uint32_t lbl_tint[A7C2_NUM_LABELS];    /* 上次 tint 指针 */
+    uint32_t lbl_txt_sig[A7C2_NUM_LABELS]; /* 文本缓存：0=未知；<0x40000000=资源 ID；>=0x80000000=文本哈希 */
+    uint32_t drag_draw_ms;                 /* 滑杆拖动最近一次重绘时间（节流） */
+    uint32_t frame_now_ms;                 /* v31：本 tick 时间戳缓存，绘制热路径不再反复 clock_gettime */
 };
 
 _Static_assert(sizeof(struct a7c2_state) <= 81920u, "a7c2_state fits --bss 81920");
@@ -988,21 +1002,129 @@ static uint32_t detect_menu_mode(volatile struct a7c2_state *s, uint32_t *out_me
 
 
 
-/* ---- Widget helpers ---- */
-static void place_panel(void *w, int x, int y, int width, int height) {
+/* ---- Widget helpers（v31：带脏检查，值没变就不发跨库 FFI 调用）---- */
+static uint32_t f32_bits(float f) {
+    union { float fv; uint32_t uv; } u;
+    u.fv = f;
+    return u.uv;
+}
+static uint32_t pack_i16_pair(int a, int b) {
+    return (uint32_t)(uint16_t)(int16_t)a | ((uint32_t)(uint16_t)(int16_t)b << 16);
+}
+static int panel_index(volatile struct a7c2_state *s, const void *w) {
+    uint32_t off = (uint32_t)(uintptr_t)w - (uint32_t)(uintptr_t)&s->panels[0][0];
+    if (off < (uint32_t)(A7C2_NUM_PANELS * A7C2_PANEL_BYTES) && (off & (A7C2_PANEL_BYTES - 1u)) == 0u)
+        return (int)(off >> 9);
+    return -1;
+}
+static int label_index(volatile struct a7c2_state *s, const void *w) {
+    uint32_t off = (uint32_t)(uintptr_t)w - (uint32_t)(uintptr_t)&s->labels[0][0];
+    if (off < (uint32_t)(A7C2_NUM_LABELS * A7C2_LABEL_BYTES) && (off & (A7C2_LABEL_BYTES - 1u)) == 0u)
+        return (int)(off >> 10);
+    return -1;
+}
+static uint32_t label_text_tag(const char *t) {
+    uint32_t h = 2166136261u;
+    if (!t) t = "";
+    while (*t) { h ^= (uint8_t)*t++; h *= 16777619u; }
+    h = (h & 0x3fffffffu) | 0x80000000u;
+    return h ? h : 0x80000001u;
+}
+static uint32_t label_rid_tag(uint32_t rid) {
+    return 0x40000000u | (rid & 0x3fffffffu);
+}
+/* 文本/资源 ID 缓存：同一标签内容没变时跳过 GEN_Label 的重排/重建纹理。*/
+static void label_set_text(volatile struct a7c2_state *s, void *w, const char *text) {
+    int li = label_index(s, w);
+    uint32_t tag = label_text_tag(text);
+    if (li >= 0) {
+        if (s->lbl_txt_sig[li] == tag) return;
+        s->lbl_txt_sig[li] = tag;
+    }
+    ((text_fn)FN_LABEL_SET_TEXT)(w, text);
+}
+static void place_panel(volatile struct a7c2_state *s, void *w, int x, int y, int width, int height) {
+    int idx = panel_index(s, w);
+    if (idx >= 0) {
+        uint32_t xy = pack_i16_pair(x, y);
+        uint32_t wh = pack_i16_pair(width, height);
+        if (s->pnl_xy[idx] != xy) {
+            const float p[2] = {(float)x, (float)y};
+            ((vec2_fn)FN_WIDGET_SET_POS)(w, p);
+            s->pnl_xy[idx] = xy;
+        }
+        if (s->pnl_wh[idx] != wh) {
+            ((size_fn)FN_PANEL_SET_SIZE)(w, (float)width, (float)height);
+            s->pnl_wh[idx] = wh;
+        }
+        return;
+    }
     const float xy[2] = {(float)x, (float)y};
     ((vec2_fn)FN_WIDGET_SET_POS)(w, xy);
     ((size_fn)FN_PANEL_SET_SIZE)(w, (float)width, (float)height);
 }
 
-static void style_panel(void *w, const unsigned char *fill, const unsigned char *edge, float ew) {
+static void style_panel(volatile struct a7c2_state *s, void *w, const unsigned char *fill,
+                        const unsigned char *edge, float ew) {
+    int idx = panel_index(s, w);
+    if (idx >= 0) {
+        uint32_t fv = (uint32_t)(uintptr_t)fill;
+        if (s->pnl_fill[idx] != fv) {
+            ((color_fn)FN_PANEL_SET_COLOR)(w, fill);
+            s->pnl_fill[idx] = fv;
+        }
+        uint32_t eb = f32_bits(ew);
+        if (s->pnl_ew[idx] != eb) {
+            ((size_fn)FN_PANEL_SET_ESIZE)(w, ew, ew);
+            s->pnl_ew[idx] = eb;
+        }
+        if (edge) {
+            uint32_t ev = (uint32_t)(uintptr_t)edge;
+            if (s->pnl_edge[idx] != ev) {
+                ((color_fn)FN_PANEL_SET_ECOLOR)(w, edge);
+                s->pnl_edge[idx] = ev;
+            }
+        }
+        return;
+    }
     ((color_fn)FN_PANEL_SET_COLOR)(w, fill);
     ((size_fn)FN_PANEL_SET_ESIZE)(w, ew, ew);
     if (edge) ((color_fn)FN_PANEL_SET_ECOLOR)(w, edge);
 }
 
-static void place_label_scaled(void *w, int x, int y, int width, int height,
+static void place_label_scaled(volatile struct a7c2_state *s, void *w, int x, int y, int width, int height,
                                float scale, float inv_scale, const unsigned char *tint) {
+    int idx = label_index(s, w);
+    if (idx >= 0) {
+        uint32_t xy = pack_i16_pair(x, y);
+        if (s->lbl_xy[idx] != xy) {
+            const float p[2] = {(float)x, (float)y};
+            ((vec2_fn)FN_WIDGET_SET_POS)(w, p);
+            s->lbl_xy[idx] = xy;
+        }
+        float fw = (float)width * inv_scale;
+        float fh = (float)height * inv_scale;
+        uint32_t wb = f32_bits(fw), hb = f32_bits(fh);
+        if (s->lbl_szw[idx] != wb || s->lbl_szh[idx] != hb) {
+            ((size_fn)FN_LABEL_SET_SIZE)(w, fw, fh);
+            s->lbl_szw[idx] = wb;
+            s->lbl_szh[idx] = hb;
+        }
+        uint32_t sb = f32_bits(scale);
+        if (s->lbl_scale[idx] != sb) {
+            const float sc[2] = {scale, scale};
+            ((vec2_fn)FN_WIDGET_SET_SCALE)(w, sc);
+            s->lbl_scale[idx] = sb;
+        }
+        if (tint) {
+            uint32_t tv = (uint32_t)(uintptr_t)tint;
+            if (s->lbl_tint[idx] != tv) {
+                ((color_fn)FN_WIDGET_SET_COLOR)(w, tint);
+                s->lbl_tint[idx] = tv;
+            }
+        }
+        return;
+    }
     const float xy[2] = {(float)x, (float)y};
     const float sc[2] = {scale, scale};
     ((vec2_fn)FN_WIDGET_SET_POS)(w, xy);
@@ -1067,23 +1189,27 @@ static uint32_t label_variant_sig(uint32_t vp)
     return h ? h : 1u;
 }
 
-/* v30: 只有值标签 (LBL_ROW_VAL0..+6) 才需要 variant；名字标签直接用 rid。
- * 深拷贝加 150ms 节流：首次挂接或 rid 变化立即复制，内容变化最多每 150ms 一次。 */
+/* v30/v31: 只有值标签 (LBL_ROW_VAL0..+6) 才需要 variant；名字标签直接用 rid。
+ * v31：加文本/资源 ID 缓存——rid 没变就不调 setText、不重建标签纹理；
+ * variant 签名只在 rid 变化或 150ms 到期时检查，不再每帧扫 VariantInfoArray。*/
 static void set_label_from_src(volatile struct a7c2_state *s, uint32_t li, void *dst_lbl, void *src_lbl) {
     uint32_t rid = ((get_u32_fn)FN_LABEL_GET_RESID)(src_lbl);
     int is_val = (li >= LBL_ROW_VAL0 && li < LBL_ROW_VAL0 + A7C2_SET_ROWS);
     if (rid != 0xffffffffu && rid != 0u) {
-        uint32_t old_rid = rd32((uint32_t)dst_lbl, 0x2dcu);
+        uint32_t tag = label_rid_tag(rid);
+        int rid_changed = (s->lbl_txt_sig[li] != tag);
         uint32_t vp = is_val ? rd32((uint32_t)src_lbl, 0x2d8u) : 0u;
-        ((u32_fn)FN_LABEL_SET_RESID)(dst_lbl, rid);
+        if (rid_changed) {
+            ((u32_fn)FN_LABEL_SET_RESID)(dst_lbl, rid);
+            s->lbl_txt_sig[li] = tag;
+            s->lbl_var_sig[li] = 0u;
+        }
         if (is_val && vp && (vp & 3u) == 0u) {
             uint32_t dvp = rd32((uint32_t)dst_lbl, 0x2d8u);
-            uint32_t sig = label_variant_sig(vp);
-            int changed = (rid != old_rid) || !dvp || (s->lbl_var_sig[li] != sig);
-            if (changed) {
-                uint32_t t = now_ms();
-                if (rid != old_rid || !dvp || !s->last_var_ms ||
-                    (uint32_t)(t - s->last_var_ms) >= 150u) {
+            uint32_t t = s->frame_now_ms ? s->frame_now_ms : now_ms();
+            if (rid_changed || !dvp || !s->last_var_ms || (uint32_t)(t - s->last_var_ms) >= 150u) {
+                uint32_t sig = label_variant_sig(vp);
+                if (rid_changed || !dvp || s->lbl_var_sig[li] != sig) {
                     ((variant_fn)FN_LABEL_SET_VARIANT)(dst_lbl, (const void *)vp);
                     s->lbl_var_sig[li] = sig;
                     s->last_var_ms = t ? t : 1u;
@@ -1093,14 +1219,23 @@ static void set_label_from_src(volatile struct a7c2_state *s, uint32_t li, void 
             s->lbl_var_sig[li] = 0u;
         }
     } else {
-        ((text_fn)FN_LABEL_SET_TEXT)(dst_lbl, "");
+        label_set_text(s, dst_lbl, "");
         if (is_val) s->lbl_var_sig[li] = 0u;
     }
 }
 
-static void set_label_rid(void *dst_lbl, uint32_t rid) {
-    if (rid != 0xffffffffu && rid != 0u) ((u32_fn)FN_LABEL_SET_RESID)(dst_lbl, rid);
-    else ((text_fn)FN_LABEL_SET_TEXT)(dst_lbl, "");
+static void set_label_rid(volatile struct a7c2_state *s, void *dst_lbl, uint32_t rid) {
+    if (rid != 0xffffffffu && rid != 0u) {
+        int li = label_index(s, dst_lbl);
+        uint32_t tag = label_rid_tag(rid);
+        if (li >= 0) {
+            if (s->lbl_txt_sig[li] == tag) return;
+            s->lbl_txt_sig[li] = tag;
+        }
+        ((u32_fn)FN_LABEL_SET_RESID)(dst_lbl, rid);
+    } else {
+        label_set_text(s, dst_lbl, "");
+    }
 }
 
 /* Crisp 6-primitive Sony A7 IV / A7C II white vector icons inside each colored square block (x=8..58, y..y+52) */
@@ -1108,57 +1243,57 @@ static void draw_rail_icon(volatile struct a7c2_state *s, uint32_t slot, int y, 
     void *p[A7C2_ICON_PRIMS];
     for (uint32_t k = 0; k < A7C2_ICON_PRIMS; k++) {
         p[k] = (void *)s->panels[PNL_ICON0 + slot * A7C2_ICON_PRIMS + k];
-        place_panel(p[k], -100, 0, 1, 1);
+        place_panel(s, p[k], -100, 0, 1, 1);
     }
     int cx = 48, cy = y + 26;
     if (slot == 0u) {
         /* My Menu: Crisp 5-point Star silhouette */
-        place_panel(p[0], cx - 2,  cy - 12, 4,  8);   style_panel(p[0], C_WHITE, C_TRANSPARENT, 0.0f);
-        place_panel(p[1], cx - 12, cy - 4,  24, 4);   style_panel(p[1], C_WHITE, C_TRANSPARENT, 0.0f);
-        place_panel(p[2], cx - 7,  cy,      14, 5);   style_panel(p[2], C_WHITE, C_TRANSPARENT, 0.0f);
-        place_panel(p[3], cx - 9,  cy + 4,  6,  7);   style_panel(p[3], C_WHITE, C_TRANSPARENT, 0.0f);
-        place_panel(p[4], cx + 3,  cy + 4,  6,  7);   style_panel(p[4], C_WHITE, C_TRANSPARENT, 0.0f);
-        place_panel(p[5], cx - 3,  cy - 2,  6,  4);   style_panel(p[5], bg, C_TRANSPARENT, 0.0f);
+        place_panel(s, p[0], cx - 2,  cy - 12, 4,  8);   style_panel(s, p[0], C_WHITE, C_TRANSPARENT, 0.0f);
+        place_panel(s, p[1], cx - 12, cy - 4,  24, 4);   style_panel(s, p[1], C_WHITE, C_TRANSPARENT, 0.0f);
+        place_panel(s, p[2], cx - 7,  cy,      14, 5);   style_panel(s, p[2], C_WHITE, C_TRANSPARENT, 0.0f);
+        place_panel(s, p[3], cx - 9,  cy + 4,  6,  7);   style_panel(s, p[3], C_WHITE, C_TRANSPARENT, 0.0f);
+        place_panel(s, p[4], cx + 3,  cy + 4,  6,  7);   style_panel(s, p[4], C_WHITE, C_TRANSPARENT, 0.0f);
+        place_panel(s, p[5], cx - 3,  cy - 2,  6,  4);   style_panel(s, p[5], bg, C_TRANSPARENT, 0.0f);
     } else if (slot == 1u) {
         /* Shooting: Sony Camera Outline + Viewfinder + Lens Ring + Movie Corner Badge (Photo 2!) */
-        place_panel(p[0], cx - 14, cy - 8,  26, 17);  style_panel(p[0], bg, C_WHITE, 2.0f);
-        place_panel(p[1], cx - 6,  cy - 12, 10, 5);   style_panel(p[1], bg, C_WHITE, 2.0f);
-        place_panel(p[2], cx - 6,  cy - 4,  10, 10);  style_panel(p[2], bg, C_WHITE, 2.0f);
-        place_panel(p[3], cx + 5,  cy + 3,  10, 9);   style_panel(p[3], C_WHITE, C_TRANSPARENT, 0.0f);
-        place_panel(p[4], cx + 7,  cy + 5,  6,  5);   style_panel(p[4], bg, C_TRANSPARENT, 0.0f);
+        place_panel(s, p[0], cx - 14, cy - 8,  26, 17);  style_panel(s, p[0], bg, C_WHITE, 2.0f);
+        place_panel(s, p[1], cx - 6,  cy - 12, 10, 5);   style_panel(s, p[1], bg, C_WHITE, 2.0f);
+        place_panel(s, p[2], cx - 6,  cy - 4,  10, 10);  style_panel(s, p[2], bg, C_WHITE, 2.0f);
+        place_panel(s, p[3], cx + 5,  cy + 3,  10, 9);   style_panel(s, p[3], C_WHITE, C_TRANSPARENT, 0.0f);
+        place_panel(s, p[4], cx + 7,  cy + 5,  6,  5);   style_panel(s, p[4], bg, C_TRANSPARENT, 0.0f);
     } else if (slot == 2u) {
         /* Exposure / Movie: Sony +/- Box (Photo 2!) */
-        place_panel(p[0], cx - 13, cy - 10, 26, 20);  style_panel(p[0], bg, C_WHITE, 2.0f);
-        place_panel(p[1], cx - 10, cy - 5,  8,  2);   style_panel(p[1], C_WHITE, C_TRANSPARENT, 0.0f);
-        place_panel(p[2], cx - 7,  cy - 8,  2,  8);   style_panel(p[2], C_WHITE, C_TRANSPARENT, 0.0f);
-        place_panel(p[3], cx + 2,  cy + 3,  8,  2);   style_panel(p[3], C_WHITE, C_TRANSPARENT, 0.0f);
-        place_panel(p[4], cx - 2,  cy - 5,  2,  10);  style_panel(p[4], C_WHITE, C_TRANSPARENT, 0.0f);
+        place_panel(s, p[0], cx - 13, cy - 10, 26, 20);  style_panel(s, p[0], bg, C_WHITE, 2.0f);
+        place_panel(s, p[1], cx - 10, cy - 5,  8,  2);   style_panel(s, p[1], C_WHITE, C_TRANSPARENT, 0.0f);
+        place_panel(s, p[2], cx - 7,  cy - 8,  2,  8);   style_panel(s, p[2], C_WHITE, C_TRANSPARENT, 0.0f);
+        place_panel(s, p[3], cx + 2,  cy + 3,  8,  2);   style_panel(s, p[3], C_WHITE, C_TRANSPARENT, 0.0f);
+        place_panel(s, p[4], cx - 2,  cy - 5,  2,  10);  style_panel(s, p[4], C_WHITE, C_TRANSPARENT, 0.0f);
     } else if (slot == 3u) {
         /* Playback: Crisp 16:9 Frame + Tapered Right-Pointing Play Triangle (Photo 2!) */
-        place_panel(p[0], cx - 14, cy - 10, 28, 20);  style_panel(p[0], bg, C_WHITE, 2.0f);
-        place_panel(p[1], cx - 5,  cy - 6,  3,  12);  style_panel(p[1], C_WHITE, C_TRANSPARENT, 0.0f);
-        place_panel(p[2], cx - 2,  cy - 4,  3,  8);   style_panel(p[2], C_WHITE, C_TRANSPARENT, 0.0f);
-        place_panel(p[3], cx + 1,  cy - 2,  3,  4);   style_panel(p[3], C_WHITE, C_TRANSPARENT, 0.0f);
-        place_panel(p[4], cx + 4,  cy - 1,  2,  2);   style_panel(p[4], C_WHITE, C_TRANSPARENT, 0.0f);
+        place_panel(s, p[0], cx - 14, cy - 10, 28, 20);  style_panel(s, p[0], bg, C_WHITE, 2.0f);
+        place_panel(s, p[1], cx - 5,  cy - 6,  3,  12);  style_panel(s, p[1], C_WHITE, C_TRANSPARENT, 0.0f);
+        place_panel(s, p[2], cx - 2,  cy - 4,  3,  8);   style_panel(s, p[2], C_WHITE, C_TRANSPARENT, 0.0f);
+        place_panel(s, p[3], cx + 1,  cy - 2,  3,  4);   style_panel(s, p[3], C_WHITE, C_TRANSPARENT, 0.0f);
+        place_panel(s, p[4], cx + 4,  cy - 1,  2,  2);   style_panel(s, p[4], C_WHITE, C_TRANSPARENT, 0.0f);
     } else if (slot == 4u) {
         /* Network: Crisp Sony Globe with Equator + Meridian + Parallels (Photo 2!) */
-        place_panel(p[0], cx - 11, cy - 11, 22, 22);  style_panel(p[0], bg, C_WHITE, 2.0f);
-        place_panel(p[1], cx - 5,  cy - 11, 10, 22);  style_panel(p[1], bg, C_WHITE, 2.0f);
-        place_panel(p[2], cx - 11, cy - 1,  22, 2);   style_panel(p[2], C_WHITE, C_TRANSPARENT, 0.0f);
-        place_panel(p[3], cx - 11, cy - 6,  22, 2);   style_panel(p[3], C_WHITE, C_TRANSPARENT, 0.0f);
-        place_panel(p[4], cx - 11, cy + 4,  22, 2);   style_panel(p[4], C_WHITE, C_TRANSPARENT, 0.0f);
+        place_panel(s, p[0], cx - 11, cy - 11, 22, 22);  style_panel(s, p[0], bg, C_WHITE, 2.0f);
+        place_panel(s, p[1], cx - 5,  cy - 11, 10, 22);  style_panel(s, p[1], bg, C_WHITE, 2.0f);
+        place_panel(s, p[2], cx - 11, cy - 1,  22, 2);   style_panel(s, p[2], C_WHITE, C_TRANSPARENT, 0.0f);
+        place_panel(s, p[3], cx - 11, cy - 6,  22, 2);   style_panel(s, p[3], C_WHITE, C_TRANSPARENT, 0.0f);
+        place_panel(s, p[4], cx - 11, cy + 4,  22, 2);   style_panel(s, p[4], C_WHITE, C_TRANSPARENT, 0.0f);
     } else if (slot == 5u) {
         /* Setup: Crisp Sony Toolbox Briefcase with Handle + Lid Seam + Center Clasp (Photo 2!) */
-        place_panel(p[0], cx - 14, cy - 6,  28, 17);  style_panel(p[0], bg, C_WHITE, 2.0f);
-        place_panel(p[1], cx - 6,  cy - 11, 12, 6);   style_panel(p[1], bg, C_WHITE, 2.0f);
-        place_panel(p[2], cx - 14, cy,      28, 2);   style_panel(p[2], C_WHITE, C_TRANSPARENT, 0.0f);
-        place_panel(p[3], cx - 3,  cy - 2,  6,  6);   style_panel(p[3], C_WHITE, C_TRANSPARENT, 0.0f);
+        place_panel(s, p[0], cx - 14, cy - 6,  28, 17);  style_panel(s, p[0], bg, C_WHITE, 2.0f);
+        place_panel(s, p[1], cx - 6,  cy - 11, 12, 6);   style_panel(s, p[1], bg, C_WHITE, 2.0f);
+        place_panel(s, p[2], cx - 14, cy,      28, 2);   style_panel(s, p[2], C_WHITE, C_TRANSPARENT, 0.0f);
+        place_panel(s, p[3], cx - 3,  cy - 2,  6,  6);   style_panel(s, p[3], C_WHITE, C_TRANSPARENT, 0.0f);
     } else {
         /* Mods: Crisp 2x2 Plugin Grid */
-        place_panel(p[0], cx - 10, cy - 10, 9,  9);   style_panel(p[0], C_WHITE, C_TRANSPARENT, 0.0f);
-        place_panel(p[1], cx + 1,  cy - 10, 9,  9);   style_panel(p[1], bg, C_WHITE, 2.0f);
-        place_panel(p[2], cx - 10, cy + 1,  9,  9);   style_panel(p[2], bg, C_WHITE, 2.0f);
-        place_panel(p[3], cx + 1,  cy + 1,  9,  9);   style_panel(p[3], C_WHITE, C_TRANSPARENT, 0.0f);
+        place_panel(s, p[0], cx - 10, cy - 10, 9,  9);   style_panel(s, p[0], C_WHITE, C_TRANSPARENT, 0.0f);
+        place_panel(s, p[1], cx + 1,  cy - 10, 9,  9);   style_panel(s, p[1], bg, C_WHITE, 2.0f);
+        place_panel(s, p[2], cx - 10, cy + 1,  9,  9);   style_panel(s, p[2], bg, C_WHITE, 2.0f);
+        place_panel(s, p[3], cx + 1,  cy + 1,  9,  9);   style_panel(s, p[3], C_WHITE, C_TRANSPARENT, 0.0f);
     }
 }
 
@@ -2529,26 +2664,29 @@ static void og_toggle(volatile struct a7c2_state *s, uint32_t now, uint32_t mode
 
 /* ---- 列表页渲染：一格 = 名称 + 值 ---- */
 /* ---- v5：触屏滑杆（对焦包围页 0..3 行，按 x 坐标 300..630 绝对映射）---- */
-static void apply_slider(volatile struct a7c2_state *s, uint32_t r, int x)
+/* v31：返回 1 表示数值真的变了（只有变化才触发重绘，拖动时按节流刷新）。*/
+static int apply_slider(volatile struct a7c2_state *s, uint32_t r, int x)
 {
     int t = x - 300;
     int n, idx = 0, acc;
+    uint32_t old = 0u, nv = 0u;
     if (t < 0) t = 0;
     if (t > 330) t = 330;
     n = (r == 0u) ? 6 : ((r == 1u) ? 7 : ((r == 2u) ? 5 : 3));
     acc = t * n;
     while (acc >= 331 && idx < n - 1) { acc -= 331; idx++; }
     if (r == 0u) {
-        s->bkt_n = (uint32_t)(idx + 1) * 5u;
+        old = s->bkt_n; nv = (uint32_t)(idx + 1) * 5u; s->bkt_n = nv;
     } else if (r == 1u) {
-        s->bkt_step = (uint32_t)(idx + 1);
+        old = s->bkt_step; nv = (uint32_t)(idx + 1); s->bkt_step = nv;
     } else if (r == 2u) {
         static const uint32_t opt[5] = {800u, 1200u, 1500u, 2000u, 2500u};
-        s->bkt_wait = opt[idx];
+        old = s->bkt_wait; nv = opt[idx]; s->bkt_wait = nv;
     } else if (r == 3u) {
         static const uint32_t opt[3] = {3000u, 5000u, 8000u};
-        s->bkt_delay = opt[idx];
+        old = s->bkt_delay; nv = opt[idx]; s->bkt_delay = nv;
     }
+    return (nv != old) ? 1 : 0;
 }
 
 /* ---- v23：统一的数值状态颜色（ON/开=绿，OFF/关=灰，E* =红，确认/应用中=橙）---- */
@@ -2573,10 +2711,10 @@ static void ui_hide(volatile struct a7c2_state *s, int rr);
 static const char *og_row_val(volatile struct a7c2_state *s, uint32_t mode);
 static void draw_fn_overlay(volatile struct a7c2_state *s)
 {
-    place_panel((void *)s->panels[PNL_COL3_BG], 295, 46, 344, 378);
-    style_panel((void *)s->panels[PNL_COL3_BG], C_BLACK, C_SONY_ORANGE, 1.0f);
-    ((text_fn)FN_LABEL_SET_TEXT)((void *)s->labels[LBL_TOP_CAT], "快捷 Fn");
-    ((text_fn)FN_LABEL_SET_TEXT)((void *)s->labels[LBL_TOP_CNT], "点按执行");
+    place_panel(s, (void *)s->panels[PNL_COL3_BG], 295, 46, 344, 378);
+    style_panel(s, (void *)s->panels[PNL_COL3_BG], C_BLACK, C_SONY_ORANGE, 1.0f);
+    label_set_text(s, (void *)s->labels[LBL_TOP_CAT], "快捷 Fn");
+    label_set_text(s, (void *)s->labels[LBL_TOP_CNT], "点按执行");
     for (int r = 0; r < 6; r++) {
         int yy = 52 + r * 60;
         int prs = (s->pressed_hit == HIT_ROW_BASE + r);
@@ -2598,13 +2736,13 @@ static void draw_fn_overlay(volatile struct a7c2_state *s)
         } else {
             nm = "返回";
         }
-        place_panel((void *)s->panels[PNL_ROW0 + r], 300, yy, 330, 54);
-        style_panel((void *)s->panels[PNL_ROW0 + r], prs ? C_ROW_PRESS : (foc ? C_ROW_SEL : C_COL3_BG), C_TRANSPARENT, 0.0f);
-        place_label_scaled((void *)s->labels[LBL_ROW_NAME0 + r], 310, yy + 12, 210, 30, 0.78f, 1.282f, C_WHITE);
-        ((text_fn)FN_LABEL_SET_TEXT)((void *)s->labels[LBL_ROW_NAME0 + r], nm);
-        place_label_scaled((void *)s->labels[LBL_ROW_VAL0 + r], 468, yy + 12, 152, 30, 0.75f, 1.333f,
+        place_panel(s, (void *)s->panels[PNL_ROW0 + r], 300, yy, 330, 54);
+        style_panel(s, (void *)s->panels[PNL_ROW0 + r], prs ? C_ROW_PRESS : (foc ? C_ROW_SEL : C_COL3_BG), C_TRANSPARENT, 0.0f);
+        place_label_scaled(s, (void *)s->labels[LBL_ROW_NAME0 + r], 310, yy + 12, 210, 30, 0.78f, 1.282f, C_WHITE);
+        label_set_text(s, (void *)s->labels[LBL_ROW_NAME0 + r], nm);
+        place_label_scaled(s, (void *)s->labels[LBL_ROW_VAL0 + r], 468, yy + 12, 152, 30, 0.75f, 1.333f,
                            (prs || foc) ? C_WHITE : val_color(val));
-        ((text_fn)FN_LABEL_SET_TEXT)((void *)s->labels[LBL_ROW_VAL0 + r], val);
+        label_set_text(s, (void *)s->labels[LBL_ROW_VAL0 + r], val);
     }
     for (int r = 6; r < (int)A7C2_SET_ROWS; r++) ui_hide(s, r);
 }
@@ -2616,22 +2754,22 @@ static void ui_row(volatile struct a7c2_state *s, int rr, const char *nm, const 
     int foc = (s->focus_col == 2 && (uint32_t)rr == s->ui_sel);
     int sel = ((uint32_t)rr == s->ui_sel);
     (void)em;
-    place_panel((void *)s->panels[PNL_ROW0 + rr], 300, yy, 330, 54);
+    place_panel(s, (void *)s->panels[PNL_ROW0 + rr], 300, yy, 330, 54);
     /* 与原生一致：只有「当前选中行」有底色 */
-    style_panel((void *)s->panels[PNL_ROW0 + rr],
+    style_panel(s, (void *)s->panels[PNL_ROW0 + rr],
                 prs ? C_ROW_PRESS : (foc ? C_SONY_ORANGE : (sel ? C_ROW_SEL : C_COL3_BG)),
                 C_TRANSPARENT, 0.0f);
-    place_label_scaled((void *)s->labels[LBL_ROW_NAME0 + rr], 310, yy + 12, 210, 30, 0.78f, 1.282f, C_WHITE);
-    ((text_fn)FN_LABEL_SET_TEXT)((void *)s->labels[LBL_ROW_NAME0 + rr], nm);
-    place_label_scaled((void *)s->labels[LBL_ROW_VAL0 + rr], 468, yy + 12, 152, 30, 0.75f, 1.333f,
+    place_label_scaled(s, (void *)s->labels[LBL_ROW_NAME0 + rr], 310, yy + 12, 210, 30, 0.78f, 1.282f, C_WHITE);
+    label_set_text(s, (void *)s->labels[LBL_ROW_NAME0 + rr], nm);
+    place_label_scaled(s, (void *)s->labels[LBL_ROW_VAL0 + rr], 468, yy + 12, 152, 30, 0.75f, 1.333f,
                        foc ? C_WHITE : (prs ? C_WHITE : val_color(val)));
-    ((text_fn)FN_LABEL_SET_TEXT)((void *)s->labels[LBL_ROW_VAL0 + rr], val);
+    label_set_text(s, (void *)s->labels[LBL_ROW_VAL0 + rr], val);
 }
 static void ui_hide(volatile struct a7c2_state *s, int rr)
 {
-    place_panel((void *)s->panels[PNL_ROW0 + rr], -400, 0, 1, 1);
-    place_label_scaled((void *)s->labels[LBL_ROW_NAME0 + rr], -400, 0, 1, 1, 0.78f, 1.282f, C_DIM);
-    place_label_scaled((void *)s->labels[LBL_ROW_VAL0 + rr], -400, 0, 1, 1, 0.75f, 1.333f, C_DIM);
+    place_panel(s, (void *)s->panels[PNL_ROW0 + rr], -400, 0, 1, 1);
+    place_label_scaled(s, (void *)s->labels[LBL_ROW_NAME0 + rr], -400, 0, 1, 1, 0.78f, 1.282f, C_DIM);
+    place_label_scaled(s, (void *)s->labels[LBL_ROW_VAL0 + rr], -400, 0, 1, 1, 0.75f, 1.333f, C_DIM);
 }
 /* 插件页的虚拟页列表: 1=插件(原生 mod 行) 3=对焦包围
  * 2026-12-16 v2：把「4=超采」从菜单里摘掉 —— 它的补丁地址是 2.03 av-cam 的，
@@ -2666,7 +2804,7 @@ static const char *og_row_val(volatile struct a7c2_state *s, uint32_t mode)
         if (e == 8u) return "E8";
         return "ERR";
     }
-    if (s->og_arm_ms && (uint32_t)(now_ms() - s->og_arm_ms) <= 8000u)
+    if (s->og_arm_ms && (uint32_t)((s->frame_now_ms ? s->frame_now_ms : now_ms()) - s->og_arm_ms) <= 8000u)
         return (s->og_pend_mode == mode) ? "\xe5\x86\x8d\xe7\x82\xb9\xe7\xa1\xae\xe8\xae\xa4" : "\xe5\x85\xb3";
     return "\xe5\x85\xb3";
 }
@@ -2893,20 +3031,20 @@ static void draw_native_rows(volatile struct a7c2_state *s, uint32_t menu,
             const unsigned char *bg = is_prs ? C_ROW_PRESS : (is_foc ? C_SONY_ORANGE : (is_act ? C_ROW_SEL : C_COL3_BG));
             uint32_t btn = menu + 0x9350u + r * 0x1118u;
 
-            place_panel((void *)s->panels[PNL_ROW0 + r], 300, y, 330, 54);
-            style_panel((void *)s->panels[PNL_ROW0 + r], bg, C_TRANSPARENT, 0.0f);
+            place_panel(s, (void *)s->panels[PNL_ROW0 + r], 300, y, 330, 54);
+            style_panel(s, (void *)s->panels[PNL_ROW0 + r], bg, C_TRANSPARENT, 0.0f);
 
-            place_label_scaled((void *)s->labels[LBL_ROW_NAME0 + r], 310, y + 12, 206, 30,
+            place_label_scaled(s, (void *)s->labels[LBL_ROW_NAME0 + r], 310, y + 12, 206, 30,
                                0.78f, 1.282f, C_WHITE);
             set_label_from_src(s, LBL_ROW_NAME0 + r, (void *)s->labels[LBL_ROW_NAME0 + r], (void *)(btn + 0x7c8u));
 
-            place_label_scaled((void *)s->labels[LBL_ROW_VAL0 + r], 518, y + 12, 106, 30,
+            place_label_scaled(s, (void *)s->labels[LBL_ROW_VAL0 + r], 518, y + 12, 106, 30,
                                0.75f, 1.333f, is_foc ? C_WHITE : C_VAL);
             set_label_from_src(s, LBL_ROW_VAL0 + r, (void *)s->labels[LBL_ROW_VAL0 + r], (void *)(btn + 0xb60u));
         } else {
-            place_panel((void *)s->panels[PNL_ROW0 + r], -400, 0, 1, 1);
-            place_label_scaled((void *)s->labels[LBL_ROW_NAME0 + r], -400, 0, 1, 1, 0.78f, 1.282f, C_DIM);
-            place_label_scaled((void *)s->labels[LBL_ROW_VAL0 + r], -400, 0, 1, 1, 0.75f, 1.333f, C_DIM);
+            place_panel(s, (void *)s->panels[PNL_ROW0 + r], -400, 0, 1, 1);
+            place_label_scaled(s, (void *)s->labels[LBL_ROW_NAME0 + r], -400, 0, 1, 1, 0.78f, 1.282f, C_DIM);
+            place_label_scaled(s, (void *)s->labels[LBL_ROW_VAL0 + r], -400, 0, 1, 1, 0.75f, 1.333f, C_DIM);
         }
     }
 }
@@ -2927,22 +3065,22 @@ static void a7c2_draw(volatile struct a7c2_state *s, uint32_t mode, uint32_t men
     int fcol = in_pop ? 3 : (int)s->focus_col;
 
     /* Pure Pitch-Black Shell + Matte Dark Col 2 & Col 3 (widened Col 1 for effortless thumb touch!) */
-    place_panel((void *)s->panels[PNL_BG], 0, 0, 640, 480);
-    style_panel((void *)s->panels[PNL_BG], C_BLACK, C_TRANSPARENT, 0.0f);
-    place_panel((void *)s->panels[PNL_COL2_BG], 90, 46, 204, 376);
-    style_panel((void *)s->panels[PNL_COL2_BG], C_COL2_BG, C_TRANSPARENT, 0.0f);
-    place_panel((void *)s->panels[PNL_COL3_BG], 295, 46, 339, 376);
-    style_panel((void *)s->panels[PNL_COL3_BG], C_COL3_BG, C_TRANSPARENT, 0.0f);
-    place_panel((void *)s->panels[PNL_DIV23], 294, 46, 1, 376);
-    style_panel((void *)s->panels[PNL_DIV23], C_DIV, C_TRANSPARENT, 0.0f);
+    place_panel(s, (void *)s->panels[PNL_BG], 0, 0, 640, 480);
+    style_panel(s, (void *)s->panels[PNL_BG], C_BLACK, C_TRANSPARENT, 0.0f);
+    place_panel(s, (void *)s->panels[PNL_COL2_BG], 90, 46, 204, 376);
+    style_panel(s, (void *)s->panels[PNL_COL2_BG], C_COL2_BG, C_TRANSPARENT, 0.0f);
+    place_panel(s, (void *)s->panels[PNL_COL3_BG], 295, 46, 339, 376);
+    style_panel(s, (void *)s->panels[PNL_COL3_BG], C_COL3_BG, C_TRANSPARENT, 0.0f);
+    place_panel(s, (void *)s->panels[PNL_DIV23], 294, 46, 1, 376);
+    style_panel(s, (void *)s->panels[PNL_DIV23], C_DIV, C_TRANSPARENT, 0.0f);
 
     /* ---- Top Bar (Pure Black: Category Title left, Page X/Y right) ---- */
-    place_label_scaled((void *)s->labels[LBL_TOP_CAT], 12, 8, 360, 32, 0.88f, 1.136f, C_WHITE);
+    place_label_scaled(s, (void *)s->labels[LBL_TOP_CAT], 12, 8, 360, 32, 0.88f, 1.136f, C_WHITE);
     if (in_pop) {
         uint32_t cur_btn = menu + 0x9350u + (row_sel > 0u ? (row_sel - 1u) : 0u) * 0x1118u;
         set_label_from_src(s, LBL_TOP_CAT, (void *)s->labels[LBL_TOP_CAT], (void *)(cur_btn + 0x7c8u));
     } else {
-        ((text_fn)FN_LABEL_SET_TEXT)((void *)s->labels[LBL_TOP_CAT], RAIL_TITLES[r_sel]);
+        label_set_text(s, (void *)s->labels[LBL_TOP_CAT], RAIL_TITLES[r_sel]);
         if (tab_sel == 7u && s->vpg >= 2u && s->vpg <= 5u) {
             int q = 0, z = 0;
             static const char pre[] = "\xe6\x8f\x92\xe4\xbb\xb6 \xe2\x96\xb8 ";
@@ -2961,7 +3099,7 @@ static void a7c2_draw(volatile struct a7c2_state *s, uint32_t mode, uint32_t men
                 while (sg[z] && q < 38) s->ui_title[q++] = sg[z++];
             }
             s->ui_title[q] = 0;
-            ((text_fn)FN_LABEL_SET_TEXT)((void *)s->labels[LBL_TOP_CAT], s->ui_title);
+            label_set_text(s, (void *)s->labels[LBL_TOP_CAT], s->ui_title);
         }
     }
 
@@ -2969,42 +3107,42 @@ static void a7c2_draw(volatile struct a7c2_state *s, uint32_t mode, uint32_t men
     int cp = uint_append(cnt, 0, 16, page_sel, 0);
     cp = str_append(cnt, cp, 16, "/");
     uint_append(cnt, cp, 16, pages, 0);
-    place_label_scaled((void *)s->labels[LBL_TOP_CNT], 500, 8, 128, 32, 0.88f, 1.136f, C_WHITE);
-    ((text_fn)FN_LABEL_SET_TEXT)((void *)s->labels[LBL_TOP_CNT], cnt);
+    place_label_scaled(s, (void *)s->labels[LBL_TOP_CNT], 500, 8, 128, 32, 0.88f, 1.136f, C_WHITE);
+    label_set_text(s, (void *)s->labels[LBL_TOP_CNT], cnt);
 
     /* ---- Bottom Bar (Authentic Sony A7 IV / A7C II: [Classic / < Back] | [MENU Close]) ---- */
-    place_panel((void *)s->panels[PNL_BTN_CLASSIC], 12, 434, 114, 34);
-    style_panel((void *)s->panels[PNL_BTN_CLASSIC],
+    place_panel(s, (void *)s->panels[PNL_BTN_CLASSIC], 12, 434, 114, 34);
+    style_panel(s, (void *)s->panels[PNL_BTN_CLASSIC],
                 s->pressed_hit == HIT_BTN_CLASSIC ? C_ROW_PRESS : C_BLACK, C_BTN_EDGE, 1.0f);
-    place_label_scaled((void *)s->labels[LBL_BOT_CLASSIC], 14, 437, 110, 28, 0.76f, 1.316f, C_SOFT);
-    ((text_fn)FN_LABEL_SET_TEXT)((void *)s->labels[LBL_BOT_CLASSIC], in_pop ? "< \u8fd4\u56de" : "\u539f\u751f\u83dc\u5355");
+    place_label_scaled(s, (void *)s->labels[LBL_BOT_CLASSIC], 14, 437, 110, 28, 0.76f, 1.316f, C_SOFT);
+    label_set_text(s, (void *)s->labels[LBL_BOT_CLASSIC], in_pop ? "< \u8fd4\u56de" : "\u539f\u751f\u83dc\u5355");
 
-    place_panel((void *)s->panels[PNL_BTN_CLOSE], 484, 434, 144, 34);
-    style_panel((void *)s->panels[PNL_BTN_CLOSE],
+    place_panel(s, (void *)s->panels[PNL_BTN_CLOSE], 484, 434, 144, 34);
+    style_panel(s, (void *)s->panels[PNL_BTN_CLOSE],
                 s->pressed_hit == HIT_BTN_CLOSE ? C_ROW_PRESS : C_BLACK, C_BTN_EDGE, 1.0f);
-    place_label_scaled((void *)s->labels[LBL_BOT_CLOSE], 486, 437, 140, 28, 0.78f, 1.282f, C_WHITE);
-    ((text_fn)FN_LABEL_SET_TEXT)((void *)s->labels[LBL_BOT_CLOSE], "\u5173\u95ed\u83dc\u5355");
+    place_label_scaled(s, (void *)s->labels[LBL_BOT_CLOSE], 486, 437, 140, 28, 0.78f, 1.282f, C_WHITE);
+    label_set_text(s, (void *)s->labels[LBL_BOT_CLOSE], "\u5173\u95ed\u83dc\u5355");
 
     /* v23：底部中间快捷 Fn 按钮（兼提示条，填满原来 141..479 的死区） */
     if (!in_pop) {
         int fn_prs = (s->pressed_hit == HIT_BTN_FN);
-        int show_notice = (s->notice_until != 0u && (int32_t)(now_ms() - s->notice_until) < 0);
-        place_panel((void *)s->panels[PNL_BTN_FN], 142, 434, 326, 34);
-        style_panel((void *)s->panels[PNL_BTN_FN],
+        int show_notice = (s->notice_until != 0u && (int32_t)((s->frame_now_ms ? s->frame_now_ms : now_ms()) - s->notice_until) < 0);
+        place_panel(s, (void *)s->panels[PNL_BTN_FN], 142, 434, 326, 34);
+        style_panel(s, (void *)s->panels[PNL_BTN_FN],
                     fn_prs ? C_ROW_PRESS : (s->fn_open ? C_ROW_SEL : C_COL2_BG),
                     (s->fn_open || show_notice) ? C_SONY_ORANGE : C_BTN_EDGE, 1.0f);
         if (show_notice) {
-            place_label_scaled((void *)s->labels[LBL_BOT_FN], 142, 438, 326, 26, 0.70f, 1.428f, C_WARN);
-            ((text_fn)FN_LABEL_SET_TEXT)((void *)s->labels[LBL_BOT_FN], "\u6b64\u9879\u9700\u539f\u751f\u83dc\u5355\uff08\u5de6\u4e0b\uff09");
+            place_label_scaled(s, (void *)s->labels[LBL_BOT_FN], 142, 438, 326, 26, 0.70f, 1.428f, C_WARN);
+            label_set_text(s, (void *)s->labels[LBL_BOT_FN], "\u6b64\u9879\u9700\u539f\u751f\u83dc\u5355\uff08\u5de6\u4e0b\uff09");
         } else {
-            place_label_scaled((void *)s->labels[LBL_BOT_FN], 142, 437, 326, 28, 0.76f, 1.316f,
+            place_label_scaled(s, (void *)s->labels[LBL_BOT_FN], 142, 437, 326, 28, 0.76f, 1.316f,
                                s->fn_open ? C_SONY_ORANGE : C_SOFT);
-            ((text_fn)FN_LABEL_SET_TEXT)((void *)s->labels[LBL_BOT_FN],
+            label_set_text(s, (void *)s->labels[LBL_BOT_FN],
                 s->fn_open ? "\u5173\u95ed Fn \u9762\u677f" : "\u5feb\u6377 Fn \u00b7 \u70b9\u6309\u6216\u53f3\u4fa7\u6a2a\u6ed1");
         }
     } else {
-        place_panel((void *)s->panels[PNL_BTN_FN], -300, 0, 1, 1);
-        place_label_scaled((void *)s->labels[LBL_BOT_FN], -300, 0, 1, 1, 0.76f, 1.316f, C_DIM);
+        place_panel(s, (void *)s->panels[PNL_BTN_FN], -300, 0, 1, 1);
+        place_label_scaled(s, (void *)s->labels[LBL_BOT_FN], -300, 0, 1, 1, 0.76f, 1.316f, C_DIM);
     }
 
     /* ---- Column 1: Widened Colored Square Sony Category Icon Blocks (x=10..86, y=46..420) ---- */
@@ -3015,12 +3153,12 @@ static void a7c2_draw(volatile struct a7c2_state *s, uint32_t mode, uint32_t men
         int is_prs = (s->pressed_hit == HIT_TAB_BASE + (int)i);
         if (RAIL_TO_TAB[i] <= tabs) {
             const unsigned char *bg = is_prs ? C_ROW_PRESS : (is_foc ? C_SONY_ORANGE : (is_act ? C_RAIL_BRIGHT[i] : C_RAIL_IDLE[i]));
-            place_panel((void *)s->panels[PNL_TAB0 + i], 10, y, 76, 52);
-            style_panel((void *)s->panels[PNL_TAB0 + i], bg, is_foc ? C_WHITE : C_TRANSPARENT, is_foc ? 1.0f : 0.0f);
+            place_panel(s, (void *)s->panels[PNL_TAB0 + i], 10, y, 76, 52);
+            style_panel(s, (void *)s->panels[PNL_TAB0 + i], bg, is_foc ? C_WHITE : C_TRANSPARENT, is_foc ? 1.0f : 0.0f);
             draw_rail_icon(s, i, y, bg);
         } else {
-            place_panel((void *)s->panels[PNL_TAB0 + i], -100, 0, 1, 1);
-            for (uint32_t k = 0; k < A7C2_ICON_PRIMS; k++) place_panel((void *)s->panels[PNL_ICON0 + i * A7C2_ICON_PRIMS + k], -100, 0, 1, 1);
+            place_panel(s, (void *)s->panels[PNL_TAB0 + i], -100, 0, 1, 1);
+            for (uint32_t k = 0; k < A7C2_ICON_PRIMS; k++) place_panel(s, (void *)s->panels[PNL_ICON0 + i * A7C2_ICON_PRIMS + k], -100, 0, 1, 1);
         }
     }
 
@@ -3034,36 +3172,36 @@ static void a7c2_draw(volatile struct a7c2_state *s, uint32_t mode, uint32_t men
             int is_prs = (!in_pop && s->pressed_hit == HIT_PAGE_BASE + r);
             const unsigned char *bg = is_prs ? C_ROW_PRESS : (is_foc ? C_SONY_ORANGE : (is_act ? C_ROW_SEL : C_COL2_BG));
 
-            place_panel((void *)s->panels[PNL_PAGE0 + r], 94, y, 196, 48);
-            style_panel((void *)s->panels[PNL_PAGE0 + r], bg, C_TRANSPARENT, 0.0f);
+            place_panel(s, (void *)s->panels[PNL_PAGE0 + r], 94, y, 196, 48);
+            style_panel(s, (void *)s->panels[PNL_PAGE0 + r], bg, C_TRANSPARENT, 0.0f);
 
             /* Colored numbered square badge [1], [2], [3]... (Photo 2 exact!) */
-            place_panel((void *)s->panels[PNL_PBADGE0 + r], 99, y + 10, 24, 28);
-            style_panel((void *)s->panels[PNL_PBADGE0 + r], acc, C_TRANSPARENT, 0.0f);
+            place_panel(s, (void *)s->panels[PNL_PBADGE0 + r], 99, y + 10, 24, 28);
+            style_panel(s, (void *)s->panels[PNL_PBADGE0 + r], acc, C_TRANSPARENT, 0.0f);
 
             char *nt = (char *)s->pnum_txt[r];
             uint_append(nt, 0, 4, (uint32_t)pidx + 1u, 0);
-            place_label_scaled((void *)s->labels[LBL_PNUM0 + r], 99, y + 10, 24, 28, 0.72f, 1.389f, C_WHITE);
-            ((text_fn)FN_LABEL_SET_TEXT)((void *)s->labels[LBL_PNUM0 + r], nt);
+            place_label_scaled(s, (void *)s->labels[LBL_PNUM0 + r], 99, y + 10, 24, 28, 0.72f, 1.389f, C_WHITE);
+            label_set_text(s, (void *)s->labels[LBL_PNUM0 + r], nt);
 
             const char *gname = get_real_group_name(tab_sel, (uint32_t)pidx, (char *)s->page_fb[r]);
-            place_label_scaled((void *)s->labels[LBL_PAGE0 + r], 128, y + 10, 160, 28,
+            place_label_scaled(s, (void *)s->labels[LBL_PAGE0 + r], 128, y + 10, 160, 28,
                                0.75f, 1.333f, is_act ? C_WHITE : (in_pop ? C_DIM : C_SOFT));
-            ((text_fn)FN_LABEL_SET_TEXT)((void *)s->labels[LBL_PAGE0 + r], gname);
+            label_set_text(s, (void *)s->labels[LBL_PAGE0 + r], gname);
         } else {
-            place_panel((void *)s->panels[PNL_PAGE0 + r], -200, 0, 1, 1);
-            place_panel((void *)s->panels[PNL_PBADGE0 + r], -200, 0, 1, 1);
-            place_label_scaled((void *)s->labels[LBL_PNUM0 + r], -200, 0, 1, 1, 0.72f, 1.389f, C_DIM);
-            place_label_scaled((void *)s->labels[LBL_PAGE0 + r], -200, 0, 1, 1, 0.75f, 1.333f, C_DIM);
+            place_panel(s, (void *)s->panels[PNL_PAGE0 + r], -200, 0, 1, 1);
+            place_panel(s, (void *)s->panels[PNL_PBADGE0 + r], -200, 0, 1, 1);
+            place_label_scaled(s, (void *)s->labels[LBL_PNUM0 + r], -200, 0, 1, 1, 0.72f, 1.389f, C_DIM);
+            place_label_scaled(s, (void *)s->labels[LBL_PAGE0 + r], -200, 0, 1, 1, 0.75f, 1.333f, C_DIM);
         }
     }
 
     /* Small white scroll-more bar at bottom of Col 2 if more pages below */
     if ((uint32_t)(s->page_scroll + A7C2_PAGE_ROWS) < pages) {
-        place_panel((void *)s->panels[PNL_MORE_DOWN], 180, 417, 24, 4);
-        style_panel((void *)s->panels[PNL_MORE_DOWN], C_WHITE, C_TRANSPARENT, 0.0f);
+        place_panel(s, (void *)s->panels[PNL_MORE_DOWN], 180, 417, 24, 4);
+        style_panel(s, (void *)s->panels[PNL_MORE_DOWN], C_WHITE, C_TRANSPARENT, 0.0f);
     } else {
-        place_panel((void *)s->panels[PNL_MORE_DOWN], -50, 0, 1, 1);
+        place_panel(s, (void *)s->panels[PNL_MORE_DOWN], -50, 0, 1, 1);
     }
 
     /* ---- Column 3: Settings List OR In-Place Option Drawer (Solid Sony Orange Focus!) ---- */
@@ -3083,20 +3221,20 @@ static void a7c2_draw(volatile struct a7c2_state *s, uint32_t mode, uint32_t men
                 int is_act = (r == sel);
                 int is_prs = (s->pressed_hit == HIT_ROW_BASE + (int)r);
                 const unsigned char *bg = is_prs ? C_ROW_PRESS : (is_act ? C_SONY_ORANGE : C_COL3_BG);
-                place_panel((void *)s->panels[PNL_ROW0 + r], 300, y, 330, 54);
-                style_panel((void *)s->panels[PNL_ROW0 + r], bg, C_TRANSPARENT, 0.0f);
+                place_panel(s, (void *)s->panels[PNL_ROW0 + r], 300, y, 330, 54);
+                style_panel(s, (void *)s->panels[PNL_ROW0 + r], bg, C_TRANSPARENT, 0.0f);
 
-                place_label_scaled((void *)s->labels[LBL_ROW_NAME0 + r], 312, y + 12, 262, 30,
+                place_label_scaled(s, (void *)s->labels[LBL_ROW_NAME0 + r], 312, y + 12, 262, 30,
                                    0.82f, 1.220f, C_WHITE);
                 set_label_from_src(s, LBL_ROW_NAME0 + r, (void *)s->labels[LBL_ROW_NAME0 + r], (void *)(popup + 0x1070u + r * 0x398u));
 
-                place_label_scaled((void *)s->labels[LBL_ROW_VAL0 + r], 578, y + 12, 44, 30,
+                place_label_scaled(s, (void *)s->labels[LBL_ROW_VAL0 + r], 578, y + 12, 44, 30,
                                    0.78f, 1.282f, C_WHITE);
-                ((text_fn)FN_LABEL_SET_TEXT)((void *)s->labels[LBL_ROW_VAL0 + r], is_act ? "OK" : "");
+                label_set_text(s, (void *)s->labels[LBL_ROW_VAL0 + r], is_act ? "OK" : "");
             } else {
-                place_panel((void *)s->panels[PNL_ROW0 + r], -400, 0, 1, 1);
-                place_label_scaled((void *)s->labels[LBL_ROW_NAME0 + r], -400, 0, 1, 1, 0.82f, 1.22f, C_DIM);
-                place_label_scaled((void *)s->labels[LBL_ROW_VAL0 + r], -400, 0, 1, 1, 0.78f, 1.28f, C_DIM);
+                place_panel(s, (void *)s->panels[PNL_ROW0 + r], -400, 0, 1, 1);
+                place_label_scaled(s, (void *)s->labels[LBL_ROW_NAME0 + r], -400, 0, 1, 1, 0.82f, 1.22f, C_DIM);
+                place_label_scaled(s, (void *)s->labels[LBL_ROW_VAL0 + r], -400, 0, 1, 1, 0.78f, 1.28f, C_DIM);
             }
         }
         a7c2_after_draw(s, menu);
@@ -3118,26 +3256,26 @@ static void a7c2_draw(volatile struct a7c2_state *s, uint32_t mode, uint32_t men
                                    : (r == 2) ? "\xe8\xb6\x85\xe9\x87\x87"
                                    : (r == 3) ? "Cine\xe6\x89\xa9\xe5\xb1\x95"
                                               : "\xe5\xbf\xab\xe9\x97\xa8\xe9\x9f\xb3";
-                place_panel((void *)s->panels[PNL_PAGE0 + r], 94, yy, 196, 48);
-                style_panel((void *)s->panels[PNL_PAGE0 + r],
+                place_panel(s, (void *)s->panels[PNL_PAGE0 + r], 94, yy, 196, 48);
+                style_panel(s, (void *)s->panels[PNL_PAGE0 + r],
                             act ? (s->focus_col == 1 ? C_SONY_ORANGE : C_ROW_SEL) : C_COL2_BG,
                             act ? C_WHITE : C_TRANSPARENT, act ? 1.0f : 0.0f);
-                place_panel((void *)s->panels[PNL_PBADGE0 + r], 99, yy + 10, 24, 28);
-                style_panel((void *)s->panels[PNL_PBADGE0 + r], acc, C_TRANSPARENT, 0.0f);
+                place_panel(s, (void *)s->panels[PNL_PBADGE0 + r], 99, yy + 10, 24, 28);
+                style_panel(s, (void *)s->panels[PNL_PBADGE0 + r], acc, C_TRANSPARENT, 0.0f);
                 {
                     char *nt = (char *)s->pnum_txt[r];
                     uint_append(nt, 0, 4, (uint32_t)(r + 1), 0);
-                    place_label_scaled((void *)s->labels[LBL_PNUM0 + r], 99, yy + 10, 24, 28, 0.72f, 1.389f, C_WHITE);
-                    ((text_fn)FN_LABEL_SET_TEXT)((void *)s->labels[LBL_PNUM0 + r], nt);
+                    place_label_scaled(s, (void *)s->labels[LBL_PNUM0 + r], 99, yy + 10, 24, 28, 0.72f, 1.389f, C_WHITE);
+                    label_set_text(s, (void *)s->labels[LBL_PNUM0 + r], nt);
                 }
-                place_label_scaled((void *)s->labels[LBL_PAGE0 + r], 128, yy + 10, 160, 28, 0.75f, 1.333f,
+                place_label_scaled(s, (void *)s->labels[LBL_PAGE0 + r], 128, yy + 10, 160, 28, 0.75f, 1.333f,
                                    act ? C_WHITE : C_SOFT);
-                ((text_fn)FN_LABEL_SET_TEXT)((void *)s->labels[LBL_PAGE0 + r], gname);
+                label_set_text(s, (void *)s->labels[LBL_PAGE0 + r], gname);
             } else {
-                place_panel((void *)s->panels[PNL_PAGE0 + r], -200, 0, 1, 1);
-                place_panel((void *)s->panels[PNL_PBADGE0 + r], -200, 0, 1, 1);
-                place_label_scaled((void *)s->labels[LBL_PNUM0 + r], -200, 0, 1, 1, 0.72f, 1.389f, C_DIM);
-                place_label_scaled((void *)s->labels[LBL_PAGE0 + r], -200, 0, 1, 1, 0.75f, 1.333f, C_DIM);
+                place_panel(s, (void *)s->panels[PNL_PAGE0 + r], -200, 0, 1, 1);
+                place_panel(s, (void *)s->panels[PNL_PBADGE0 + r], -200, 0, 1, 1);
+                place_label_scaled(s, (void *)s->labels[LBL_PNUM0 + r], -200, 0, 1, 1, 0.72f, 1.389f, C_DIM);
+                place_label_scaled(s, (void *)s->labels[LBL_PAGE0 + r], -200, 0, 1, 1, 0.75f, 1.333f, C_DIM);
             }
         }
         {
@@ -3146,7 +3284,7 @@ static void a7c2_draw(volatile struct a7c2_state *s, uint32_t mode, uint32_t men
             for (uint32_t vi = 0; vi < VPG_N; vi++) if (VPG_PAGES[vi] == pg) { pno = vi + 1u; break; }
             int cp = uint_append(cnt, 0, 16, pno, 0);
             cp = str_append(cnt, cp, 16, "/5");
-            ((text_fn)FN_LABEL_SET_TEXT)((void *)s->labels[LBL_TOP_CNT], cnt);
+            label_set_text(s, (void *)s->labels[LBL_TOP_CNT], cnt);
         }
         if (pg >= 2u) {
             ui_page(s);
@@ -3170,20 +3308,20 @@ static void a7c2_draw(volatile struct a7c2_state *s, uint32_t mode, uint32_t men
             const unsigned char *bg = is_prs ? C_ROW_PRESS : (is_foc ? C_SONY_ORANGE : (is_act ? C_ROW_SEL : C_COL3_BG));
             uint32_t btn = menu + 0x9350u + r * 0x1118u;
 
-            place_panel((void *)s->panels[PNL_ROW0 + r], 300, y, 330, 54);
-            style_panel((void *)s->panels[PNL_ROW0 + r], bg, C_TRANSPARENT, 0.0f);
+            place_panel(s, (void *)s->panels[PNL_ROW0 + r], 300, y, 330, 54);
+            style_panel(s, (void *)s->panels[PNL_ROW0 + r], bg, C_TRANSPARENT, 0.0f);
 
-            place_label_scaled((void *)s->labels[LBL_ROW_NAME0 + r], 310, y + 12, 206, 30,
+            place_label_scaled(s, (void *)s->labels[LBL_ROW_NAME0 + r], 310, y + 12, 206, 30,
                                0.78f, 1.282f, C_WHITE);
             set_label_from_src(s, LBL_ROW_NAME0 + r, (void *)s->labels[LBL_ROW_NAME0 + r], (void *)(btn + 0x7c8u));
 
-            place_label_scaled((void *)s->labels[LBL_ROW_VAL0 + r], 518, y + 12, 106, 30,
+            place_label_scaled(s, (void *)s->labels[LBL_ROW_VAL0 + r], 518, y + 12, 106, 30,
                                0.75f, 1.333f, is_foc ? C_WHITE : C_VAL);
             set_label_from_src(s, LBL_ROW_VAL0 + r, (void *)s->labels[LBL_ROW_VAL0 + r], (void *)(btn + 0xb60u));
         } else {
-            place_panel((void *)s->panels[PNL_ROW0 + r], -400, 0, 1, 1);
-            place_label_scaled((void *)s->labels[LBL_ROW_NAME0 + r], -400, 0, 1, 1, 0.78f, 1.282f, C_DIM);
-            place_label_scaled((void *)s->labels[LBL_ROW_VAL0 + r], -400, 0, 1, 1, 0.75f, 1.333f, C_DIM);
+            place_panel(s, (void *)s->panels[PNL_ROW0 + r], -400, 0, 1, 1);
+            place_label_scaled(s, (void *)s->labels[LBL_ROW_NAME0 + r], -400, 0, 1, 1, 0.78f, 1.282f, C_DIM);
+            place_label_scaled(s, (void *)s->labels[LBL_ROW_VAL0 + r], -400, 0, 1, 1, 0.75f, 1.333f, C_DIM);
         }
     }
     /* v23：非插件页也真正把快捷 Fn 面板画出来（以前只在 tab7 调用，横滑后在别页形成不可见 Fn 态吞点击） */
@@ -3219,21 +3357,21 @@ static void a7c2_draw_sub(volatile struct a7c2_state *s, uint32_t mode, uint32_t
     const unsigned char *acc = C_RAIL_BRIGHT[r_sel];
     int in_pop = (mode == 2u);
 
-    place_panel((void *)s->panels[PNL_BG], 0, 0, 640, 480);
-    style_panel((void *)s->panels[PNL_BG], C_BLACK, C_TRANSPARENT, 0.0f);
-    place_panel((void *)s->panels[PNL_COL2_BG], 90, 46, 544, 376);
-    style_panel((void *)s->panels[PNL_COL2_BG], C_COL2_BG, C_TRANSPARENT, 0.0f);
-    place_panel((void *)s->panels[PNL_COL3_BG], -300, 0, 1, 1);
-    place_panel((void *)s->panels[PNL_DIV23], -300, 0, 1, 1);
+    place_panel(s, (void *)s->panels[PNL_BG], 0, 0, 640, 480);
+    style_panel(s, (void *)s->panels[PNL_BG], C_BLACK, C_TRANSPARENT, 0.0f);
+    place_panel(s, (void *)s->panels[PNL_COL2_BG], 90, 46, 544, 376);
+    style_panel(s, (void *)s->panels[PNL_COL2_BG], C_COL2_BG, C_TRANSPARENT, 0.0f);
+    place_panel(s, (void *)s->panels[PNL_COL3_BG], -300, 0, 1, 1);
+    place_panel(s, (void *)s->panels[PNL_DIV23], -300, 0, 1, 1);
 
     /* 顶部标题：当前层级名称（行名称资源）+ 右上角 选中/总数 */
-    place_label_scaled((void *)s->labels[LBL_TOP_CAT], 12, 8, 420, 32, 0.88f, 1.136f, C_WHITE);
+    place_label_scaled(s, (void *)s->labels[LBL_TOP_CAT], 12, 8, 420, 32, 0.88f, 1.136f, C_WHITE);
     {
         uint32_t rid = 0u;
         if (in_pop) rid = s->sub_pop_title_rid;
         else if (s->sub_depth >= 1u && s->sub_depth <= 4u) rid = s->sub_title_stack[s->sub_depth - 1u];
-        if (rid != 0u && rid != 0xffffffffu) set_label_rid((void *)s->labels[LBL_TOP_CAT], rid);
-        else ((text_fn)FN_LABEL_SET_TEXT)((void *)s->labels[LBL_TOP_CAT], "\xe5\xad\x90\xe8\x8f\x9c\xe5\x8d\x95"); /* 子菜单 */
+        if (rid != 0u && rid != 0xffffffffu) set_label_rid(s, (void *)s->labels[LBL_TOP_CAT], rid);
+        else label_set_text(s, (void *)s->labels[LBL_TOP_CAT], "\xe5\xad\x90\xe8\x8f\x9c\xe5\x8d\x95"); /* 子菜单 */
     }
 
     uint32_t rows = 0u, row_sel = 1u;
@@ -3251,8 +3389,8 @@ static void a7c2_draw_sub(volatile struct a7c2_state *s, uint32_t mode, uint32_t
         cp = str_append(cnt, cp, 16, "/");
         (void)uint_append(cnt, cp, 16, rows, 0);
         rows = vis;
-        place_label_scaled((void *)s->labels[LBL_TOP_CNT], 500, 8, 128, 32, 0.88f, 1.136f, C_WHITE);
-        ((text_fn)FN_LABEL_SET_TEXT)((void *)s->labels[LBL_TOP_CNT], cnt);
+        place_label_scaled(s, (void *)s->labels[LBL_TOP_CNT], 500, 8, 128, 32, 0.88f, 1.136f, C_WHITE);
+        label_set_text(s, (void *)s->labels[LBL_TOP_CNT], cnt);
     } else {
         if (s->sub_node) {
             rows = rd32(s->sub_node, 8u);
@@ -3266,35 +3404,35 @@ static void a7c2_draw_sub(volatile struct a7c2_state *s, uint32_t mode, uint32_t
         int cp = uint_append(cnt, 0, 16, row_sel, 0);
         cp = str_append(cnt, cp, 16, "/");
         (void)uint_append(cnt, cp, 16, rows, 0);
-        place_label_scaled((void *)s->labels[LBL_TOP_CNT], 500, 8, 128, 32, 0.88f, 1.136f, C_WHITE);
-        ((text_fn)FN_LABEL_SET_TEXT)((void *)s->labels[LBL_TOP_CNT], cnt);
+        place_label_scaled(s, (void *)s->labels[LBL_TOP_CNT], 500, 8, 128, 32, 0.88f, 1.136f, C_WHITE);
+        label_set_text(s, (void *)s->labels[LBL_TOP_CNT], cnt);
     }
 
     /* 底栏 */
-    place_panel((void *)s->panels[PNL_BTN_CLASSIC], 12, 434, 114, 34);
-    style_panel((void *)s->panels[PNL_BTN_CLASSIC],
+    place_panel(s, (void *)s->panels[PNL_BTN_CLASSIC], 12, 434, 114, 34);
+    style_panel(s, (void *)s->panels[PNL_BTN_CLASSIC],
                 s->pressed_hit == HIT_BTN_CLASSIC ? C_ROW_PRESS : C_BLACK, C_BTN_EDGE, 1.0f);
-    place_label_scaled((void *)s->labels[LBL_BOT_CLASSIC], 14, 437, 110, 28, 0.76f, 1.316f, C_SOFT);
-    ((text_fn)FN_LABEL_SET_TEXT)((void *)s->labels[LBL_BOT_CLASSIC], "< \xe8\xbf\x94\xe5\x9b\x9e"); /* < 返回 */
+    place_label_scaled(s, (void *)s->labels[LBL_BOT_CLASSIC], 14, 437, 110, 28, 0.76f, 1.316f, C_SOFT);
+    label_set_text(s, (void *)s->labels[LBL_BOT_CLASSIC], "< \xe8\xbf\x94\xe5\x9b\x9e"); /* < 返回 */
 
-    place_panel((void *)s->panels[PNL_BTN_CLOSE], 484, 434, 144, 34);
-    style_panel((void *)s->panels[PNL_BTN_CLOSE],
+    place_panel(s, (void *)s->panels[PNL_BTN_CLOSE], 484, 434, 144, 34);
+    style_panel(s, (void *)s->panels[PNL_BTN_CLOSE],
                 s->pressed_hit == HIT_BTN_CLOSE ? C_ROW_PRESS : C_BLACK, C_BTN_EDGE, 1.0f);
-    place_label_scaled((void *)s->labels[LBL_BOT_CLOSE], 486, 437, 140, 28, 0.78f, 1.282f, C_WHITE);
-    ((text_fn)FN_LABEL_SET_TEXT)((void *)s->labels[LBL_BOT_CLOSE], "\xe5\x85\xb3\xe9\x97\xad\xe8\x8f\x9c\xe5\x8d\x95"); /* 关闭菜单 */
+    place_label_scaled(s, (void *)s->labels[LBL_BOT_CLOSE], 486, 437, 140, 28, 0.78f, 1.282f, C_WHITE);
+    label_set_text(s, (void *)s->labels[LBL_BOT_CLOSE], "\xe5\x85\xb3\xe9\x97\xad\xe8\x8f\x9c\xe5\x8d\x95"); /* 关闭菜单 */
 
     if (!in_pop) {
-        place_panel((void *)s->panels[PNL_BTN_FN], 142, 434, 326, 34);
-        style_panel((void *)s->panels[PNL_BTN_FN],
+        place_panel(s, (void *)s->panels[PNL_BTN_FN], 142, 434, 326, 34);
+        style_panel(s, (void *)s->panels[PNL_BTN_FN],
                     s->pressed_hit == HIT_BTN_FN ? C_ROW_PRESS : (s->fn_open ? C_ROW_SEL : C_COL2_BG),
                     s->fn_open ? C_SONY_ORANGE : C_BTN_EDGE, 1.0f);
-        place_label_scaled((void *)s->labels[LBL_BOT_FN], 142, 437, 326, 28, 0.76f, 1.316f,
+        place_label_scaled(s, (void *)s->labels[LBL_BOT_FN], 142, 437, 326, 28, 0.76f, 1.316f,
                            s->fn_open ? C_SONY_ORANGE : C_SOFT);
-        ((text_fn)FN_LABEL_SET_TEXT)((void *)s->labels[LBL_BOT_FN],
+        label_set_text(s, (void *)s->labels[LBL_BOT_FN],
             s->fn_open ? "\xe5\x85\xb3\xe9\x97\xad Fn \xe9\x9d\xa2\xe6\x9d\xbf" : "\xe5\xbf\xab\xe6\x8d\xb7 Fn \xc2\xb7 \xe7\x82\xb9\xe6\x8c\x89\xe6\x88\x96\xe5\x8f\xb3\xe4\xbe\xa7\xe6\xa8\xaa\xe6\xbb\x91");
     } else {
-        place_panel((void *)s->panels[PNL_BTN_FN], -300, 0, 1, 1);
-        place_label_scaled((void *)s->labels[LBL_BOT_FN], -300, 0, 1, 1, 0.76f, 1.316f, C_DIM);
+        place_panel(s, (void *)s->panels[PNL_BTN_FN], -300, 0, 1, 1);
+        place_label_scaled(s, (void *)s->labels[LBL_BOT_FN], -300, 0, 1, 1, 0.76f, 1.316f, C_DIM);
     }
 
     /* 左侧分类栏保持可见 */
@@ -3302,19 +3440,19 @@ static void a7c2_draw_sub(volatile struct a7c2_state *s, uint32_t mode, uint32_t
         int y = 46 + (int)i * 53;
         int is_act = (i == r_sel);
         const unsigned char *bg = is_act ? C_RAIL_BRIGHT[i] : C_RAIL_IDLE[i];
-        place_panel((void *)s->panels[PNL_TAB0 + i], 10, y, 76, 52);
-        style_panel((void *)s->panels[PNL_TAB0 + i], bg, C_TRANSPARENT, 0.0f);
+        place_panel(s, (void *)s->panels[PNL_TAB0 + i], 10, y, 76, 52);
+        style_panel(s, (void *)s->panels[PNL_TAB0 + i], bg, C_TRANSPARENT, 0.0f);
         draw_rail_icon(s, i, y, bg);
     }
 
     /* 中间页列全部隐藏（二级页使用全宽） */
     for (uint32_t r = 0; r < A7C2_PAGE_ROWS; r++) {
-        place_panel((void *)s->panels[PNL_PAGE0 + r], -200, 0, 1, 1);
-        place_panel((void *)s->panels[PNL_PBADGE0 + r], -200, 0, 1, 1);
-        place_label_scaled((void *)s->labels[LBL_PNUM0 + r], -200, 0, 1, 1, 0.72f, 1.389f, C_DIM);
-        place_label_scaled((void *)s->labels[LBL_PAGE0 + r], -200, 0, 1, 1, 0.75f, 1.333f, C_DIM);
+        place_panel(s, (void *)s->panels[PNL_PAGE0 + r], -200, 0, 1, 1);
+        place_panel(s, (void *)s->panels[PNL_PBADGE0 + r], -200, 0, 1, 1);
+        place_label_scaled(s, (void *)s->labels[LBL_PNUM0 + r], -200, 0, 1, 1, 0.72f, 1.389f, C_DIM);
+        place_label_scaled(s, (void *)s->labels[LBL_PAGE0 + r], -200, 0, 1, 1, 0.75f, 1.333f, C_DIM);
     }
-    place_panel((void *)s->panels[PNL_MORE_DOWN], -50, 0, 1, 1);
+    place_panel(s, (void *)s->panels[PNL_MORE_DOWN], -50, 0, 1, 1);
 
     /* 全宽行列表 */
     for (uint32_t r = 0; r < A7C2_SET_ROWS; r++) {
@@ -3323,29 +3461,29 @@ static void a7c2_draw_sub(volatile struct a7c2_state *s, uint32_t mode, uint32_t
             int is_act = (r + 1u == row_sel);
             int is_prs = (s->pressed_hit == HIT_ROW_BASE + (int)r);
             const unsigned char *bg = is_prs ? C_ROW_PRESS : (is_act ? C_SONY_ORANGE : C_COL3_BG);
-            place_panel((void *)s->panels[PNL_ROW0 + r], 102, y, 524, 54);
-            style_panel((void *)s->panels[PNL_ROW0 + r], bg, C_TRANSPARENT, 0.0f);
+            place_panel(s, (void *)s->panels[PNL_ROW0 + r], 102, y, 524, 54);
+            style_panel(s, (void *)s->panels[PNL_ROW0 + r], bg, C_TRANSPARENT, 0.0f);
             if (in_pop) {
                 uint32_t popup = menu + 0xfb20u;
-                place_label_scaled((void *)s->labels[LBL_ROW_NAME0 + r], 114, y + 12, 390, 30,
+                place_label_scaled(s, (void *)s->labels[LBL_ROW_NAME0 + r], 114, y + 12, 390, 30,
                                    0.82f, 1.220f, C_WHITE);
                 set_label_from_src(s, LBL_ROW_NAME0 + r, (void *)s->labels[LBL_ROW_NAME0 + r], (void *)(popup + 0x1070u + r * 0x398u));
-                place_label_scaled((void *)s->labels[LBL_ROW_VAL0 + r], 550, y + 12, 64, 30,
+                place_label_scaled(s, (void *)s->labels[LBL_ROW_VAL0 + r], 550, y + 12, 64, 30,
                                    0.78f, 1.282f, C_WHITE);
-                ((text_fn)FN_LABEL_SET_TEXT)((void *)s->labels[LBL_ROW_VAL0 + r], is_act ? "OK" : "");
+                label_set_text(s, (void *)s->labels[LBL_ROW_VAL0 + r], is_act ? "OK" : "");
             } else {
                 uint32_t btn = menu + 0x9350u + r * 0x1118u;
-                place_label_scaled((void *)s->labels[LBL_ROW_NAME0 + r], 114, y + 12, 322, 30,
+                place_label_scaled(s, (void *)s->labels[LBL_ROW_NAME0 + r], 114, y + 12, 322, 30,
                                    0.80f, 1.25f, C_WHITE);
                 set_label_from_src(s, LBL_ROW_NAME0 + r, (void *)s->labels[LBL_ROW_NAME0 + r], (void *)(btn + 0x7c8u));
-                place_label_scaled((void *)s->labels[LBL_ROW_VAL0 + r], 438, y + 12, 178, 30,
+                place_label_scaled(s, (void *)s->labels[LBL_ROW_VAL0 + r], 438, y + 12, 178, 30,
                                    0.76f, 1.316f, C_VAL);
                 set_label_from_src(s, LBL_ROW_VAL0 + r, (void *)s->labels[LBL_ROW_VAL0 + r], (void *)(btn + 0xb60u));
             }
         } else {
-            place_panel((void *)s->panels[PNL_ROW0 + r], -400, 0, 1, 1);
-            place_label_scaled((void *)s->labels[LBL_ROW_NAME0 + r], -400, 0, 1, 1, 0.80f, 1.25f, C_DIM);
-            place_label_scaled((void *)s->labels[LBL_ROW_VAL0 + r], -400, 0, 1, 1, 0.76f, 1.316f, C_DIM);
+            place_panel(s, (void *)s->panels[PNL_ROW0 + r], -400, 0, 1, 1);
+            place_label_scaled(s, (void *)s->labels[LBL_ROW_NAME0 + r], -400, 0, 1, 1, 0.80f, 1.25f, C_DIM);
+            place_label_scaled(s, (void *)s->labels[LBL_ROW_VAL0 + r], -400, 0, 1, 1, 0.76f, 1.316f, C_DIM);
         }
     }
     if (s->fn_open) draw_fn_overlay(s);
@@ -3796,6 +3934,7 @@ static void a7c2_tick(void *self) {
     uint32_t now = now_ms();
     if ((now - s->last_tick_ms) < 8u) return;
     s->last_tick_ms = now;
+    s->frame_now_ms = now;
 
     /* v30：菜单内按 Play 的延迟第二步：菜单关闭动画走完后再注入原生 Play，切回放界面 */
     if (s->play_phase && (int32_t)(now - s->play_at_ms) >= 0) {
@@ -4171,6 +4310,7 @@ static void a7c2_tick(void *self) {
         /* 扫描期间可能耗时数百毫秒：刷新时间戳/触摸状态，并重新获取菜单对象指针，
          * 防止原生重建菜单后继续操作旧指针。*/
         now = now_ms();
+        s->frame_now_ms = now;
         uint32_t m2 = lookup_live_menu(s);
         if (m2) {
             s->hidden_menu = 0u;
@@ -4421,27 +4561,9 @@ static void a7c2_tick(void *self) {
         if (s->layer) ((unary_fn)FN_LAYER_MOVE_LAST)(s->layer);
     }
 
-    if (s->cooldown_until && (int32_t)(now - s->cooldown_until) < 0) {
-        if (need_redraw) a7c2_draw(s, mode, menu, root, tab_sel, page_sel, pages, row_sel, rows);
-        /* v22: 冷却期内也必须跟踪手指抬起。否则快速点按（按下后 <25ms 抬起、或页签按下即切页后
-         * 立刻抬手）会漏掉 release，touching 卡在 1，下一次点击被当成旧手指拖动而直接失效。*/
-        if (s->touching) {
-            short cx = 32767, cy = 32767;
-            ((mouse_pos_fn)FN_WS_MOUSE_POS)(s->system, 0u, &cx, &cy);
-            int cst = ((mouse_state_fn)FN_WS_MOUSE_STATE)(s->system, 0u, 0u);
-            if (cst != 5) {
-                s->touching = 0u;
-                s->touch_hit = HIT_NONE;
-                s->touch_cancelled = 1u;
-                s->drag_mode = 0u;
-                if (s->pressed_hit != HIT_NONE) {
-                    s->pressed_hit = HIT_NONE;
-                    a7c2_draw(s, mode, menu, root, tab_sel, page_sel, pages, row_sel, rows);
-                }
-            }
-        }
-        return;
-    }
+    /* v31：去掉 20~30ms 冷却期对触摸轮询/补刷的整段封锁。
+     * 旧逻辑冷却期内直接 return，快速连点、滑动起步和抬手后的下一次点击都被硬生生吞掉，
+     * 手感发木。触摸状态机本身已有 touching/pressed_hit/touch_cancelled 去重。*/
     s->cooldown_until = 0u;
 
     /* ---- 触摸确认后的补刷：逼原生重建该行标签 ----
@@ -4496,7 +4618,8 @@ static void a7c2_tick(void *self) {
                     s->focus_col = 2;
                     s->touch_cancelled = 1u;
                     s->pressed_hit = hit;
-                    apply_slider(s, s->drag_row, (int)x);
+                    (void)apply_slider(s, s->drag_row, (int)x);
+                    s->drag_draw_ms = now;
                     need_redraw = 1;
                 }
                 /* Instant zero-latency category switch on finger-down for Col 1 icons! */
@@ -4540,9 +4663,13 @@ static void a7c2_tick(void *self) {
                 }
                 if (s->pressed_hit != hit) { s->pressed_hit = hit; need_redraw = 1; }
             } else if (s->drag_mode == 3u) {
-                /* v5：滑杆拖动中 */
-                apply_slider(s, s->drag_row, (int)x);
-                need_redraw = 1;
+                /* v5：滑杆拖动中；v31：只在数值变化且距上次重绘 >=30ms 时刷新，避免 125Hz 全量重绘拖垮交互 */
+                s->drag_x0 = (int32_t)x;
+                int ch = apply_slider(s, s->drag_row, (int)x);
+                if (ch && (uint32_t)(now - s->drag_draw_ms) >= 30u) {
+                    s->drag_draw_ms = now;
+                    need_redraw = 1;
+                }
             } else if (s->drag_mode == 4u) {
                 /* v5：已判定为滑动（Fn 开关），吃掉后续移动 */
             } else if (mode == 1u && tab_sel != 7u && s->touch_hit >= HIT_PAGE_BASE && s->touch_hit < HIT_PAGE_BASE + A7C2_PAGE_ROWS) {
@@ -4602,12 +4729,18 @@ static void a7c2_tick(void *self) {
         }
     } else if (s->touching) {
         s->last_touch_state = (uint32_t)state;
+        uint32_t was_dm = s->drag_mode;
         s->drag_mode = 0u;
         int hit = s->touch_hit;
         uint32_t cancelled = s->touch_cancelled;
         s->touching = 0u;
         s->touch_hit = HIT_NONE;
         if (s->pressed_hit != HIT_NONE) { s->pressed_hit = HIT_NONE; need_redraw = 1; }
+        if (was_dm == 3u) {
+            /* v31：松手时按最后位置补一次最终值并刷新，保证结尾不丢格 */
+            (void)apply_slider(s, s->drag_row, s->drag_x0);
+            need_redraw = 1;
+        }
 
         if (!cancelled && hit != HIT_NONE) {
             if (mode == 2u) {
@@ -4937,6 +5070,17 @@ int a7c2_life(int on) {
         }
         init_label((void *)s->labels[i], s->layer_id, ha);
     }
+    /* v31：新建控件后清空绘制缓存，确保首帧把全部属性/文本真正写给原生控件 */
+    for (int i = 0; i < A7C2_NUM_PANELS; i++) {
+        s->pnl_xy[i] = 0xffffffffu; s->pnl_wh[i] = 0xffffffffu;
+        s->pnl_fill[i] = 0xffffffffu; s->pnl_edge[i] = 0xffffffffu; s->pnl_ew[i] = 0xffffffffu;
+    }
+    for (int i = 0; i < A7C2_NUM_LABELS; i++) {
+        s->lbl_xy[i] = 0xffffffffu; s->lbl_szw[i] = 0xffffffffu; s->lbl_szh[i] = 0xffffffffu;
+        s->lbl_scale[i] = 0xffffffffu; s->lbl_tint[i] = 0xffffffffu; s->lbl_txt_sig[i] = 0u;
+    }
+    s->last_var_ms = 0u;
+    s->drag_draw_ms = 0u;
 
     a7c2_memset((void *)s->ticker_buf, 0, A7C2_PANEL_BYTES);
     ((ctor_fn)FN_WIDGET_CTOR)((void *)s->ticker_buf);

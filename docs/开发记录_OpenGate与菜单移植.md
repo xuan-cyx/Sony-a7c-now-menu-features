@@ -210,3 +210,13 @@ v16 改动：
 - 新增 `a7c2_sub_tick()`：方向键/触摸移动用 `setItemSelectedBySRNum` + `MT_MENU_BINDING/REFRESH` 同步原生；确认键/点行发 `KEY_ENTER_PRESS`，320ms 后若第一行名称变化且子节点有子项则递归压栈（最多 4 层），若开弹窗则正常画全宽选项；`< 返回`、左键、MENU 发 `KEY_MENU_PRESS` 返回上一级；快捷 Fn 面板在二级页仍可用。支持触摸高亮/抬起触发与弹窗内点选。
 - 兼容处理：`in_sub==1` 且 `menu` 仍在但 `mode==0` 的过渡窗口（900ms 内）不再被旧 `!mode` 分支立即清掉，交给 sub 检测；返回主菜单后的 350ms 内强制重绘，避免原生行控件异步回填造成旧行残留。未匹配到“行集变化”的行仍保留 v24 提示兜底。
 - 构建：`MenuA7C2_200.mod` 51,908 B，code 51,136 B，bss 81,920 B，hooks=1；sha256 `41F8DAC0489A45EE1ED32B4ECE1F7969E98A2C19CFFC320DCDBA7207B27B9B30`；`validate_payload.py` 返回 0；已写入 `H:\mods\MenuA7C2_200.mod` 并 flush 回读一致。源码备份 `work\menu_a7c2_sfx200_v25.c`，mod 备份 `work\MenuA7C2_200_v25_backup.mod`。
+
+## v26–v29 摘要
+
+- **v26**：去拜耳 E5 修复（未知但结构完整的原厂表也允许 50% 缩放 + 缩放后哈希回读校验）；OpenGate 过渡保持；拍摄界面 Fn 菜单恢复位置/命中区（原生单例被移到 x=-2000 后延迟归位）。
+- **v27**：撤掉把所有 `0x150100xx` 自定义键吞掉并映射快捷 Fn 的逻辑，只拦截方向/滚轮/OK/MENU，其余按键带 120ms pass 标记原样交还原生 EventQueue。
+- **v28**：运行期 timing pair 改写增加 24B 时序行上下文校验（剔除 HD pair 静态伪命中 0x03E91B38 等）；OpenGate 应用后原生菜单被关闭时定时发送 MENU 重开。新增电影模式热改保护，但误用了 `CmnForUseMultipleViewStatus::getMovieModeStatus()`。
+- **v29**：
+  - 发现 `getMovieModeStatus()` 是菜单项“存在性”标志（与 `getWBExistenceStatus` 同类，读全局状态位 11），不是当前拍摄模式，拍照模式下也返回 1；v28 因此让 OpenGate 永远直接返回 E5 不执行。v29 撤掉该判断，保留 v28 其余安全修复。
+  - 修复显示值为 A7C II 规格（`RAW 32M`、`4K 60`）：原厂动态行值用 `VariantInfoArray` 按机型/设置选文本，旧代码只复制 resid 得到资源表默认变体。新增 `GEN_Label::setVariantInfo`（libObj ELF 0x3E85DC → 调用地址 +1）同步源标签变体数组；按 `VariantInfoArray` 内容签名（vptr + vector 元素 FNV）去重，仅在 rid/变体变化时深拷贝，避免每帧堆分配。
+  - 成品：`MenuA7C2_200.mod` 53,576 B，code 52,872 B，bss 81,920 B，hooks=1；sha256 `EF949AD640FC7FE86D9427EF9A1661D380EAEF58BF7F848DA952394513366FF8`；`validate_payload.py` 通过；已写入 `H:\mods\MenuA7C2_200.mod` 并 flush 回读一致。源码备份 `work\menu_a7c2_sfx200_v29.c`，mod 备份 `work\MenuA7C2_200_v29_backup.mod`。

@@ -62,7 +62,8 @@
 #define FN_PANEL_SET_ECOLOR (LIBOBJ_REF_BASE + 0x00435efbu)   /* GEN_Panel::setEdgeColorDirect(const CColor&) */
 #define FN_LABEL_SET_SIZE   (LIBOBJ_REF_BASE + 0x003e90e9u)   /* GEN_Label::setSize(float,float) */
 #define FN_LABEL_SET_TEXT   (LIBOBJ_REF_BASE + 0x003e8637u)   /* GEN_Label::setTextDirect(const char*) */
-#define FN_LABEL_SET_RESID  (LIBOBJ_REF_BASE + 0x003e946du)   /* GEN_Label::setText(uint32_t) 候选 */
+#define FN_LABEL_SET_RESID  (LIBOBJ_REF_BASE + 0x003e946du)   /* GEN_Label::setText(uint32_t) */
+#define FN_LABEL_SET_VARIANT (LIBOBJ_REF_BASE + 0x003e85ddu)  /* GEN_Label::setVariantInfo(VariantInfoArray) */
 #define FN_LABEL_GET_RESID  (LIBOBJ_REF_BASE + 0x003e861bu)   /* GEN_Label::getText() */
 #define FN_LABEL_GET_TEXT   (LIBOBJ_REF_BASE + 0x003e861bu)
 #define FN_LABEL_SET_HALIGN (LIBOBJ_REF_BASE + 0x003e86a5u)   /* GEN_Label::setHorizontalAlign(uint32_t) */
@@ -173,6 +174,7 @@ typedef void (*vec2_fn)(void *, const float *);
 typedef void (*size_fn)(void *, float, float);
 typedef void (*text_fn)(void *, const char *);
 typedef void (*u32_fn)(void *, uint32_t);
+typedef void (*variant_fn)(void *, const void *);
 typedef uint32_t (*get_u32_fn)(void *);
 typedef void (*color_fn)(void *, const unsigned char *);
 typedef uint32_t (*id_fn)(const char *);
@@ -249,6 +251,7 @@ struct a7c2_state {
     uint8_t  panels[A7C2_NUM_PANELS][A7C2_PANEL_BYTES];
     uint8_t  ticker_buf[A7C2_PANEL_BYTES];
     uint8_t  labels[A7C2_NUM_LABELS][A7C2_LABEL_BYTES];
+    uint32_t lbl_var_sig[A7C2_NUM_LABELS];   /* v29: 已复制的 VariantInfoArray 内容签名 */
     char     top_cnt[16];
     char     pnum_txt[A7C2_PAGE_ROWS][4];
     char     page_fb[A7C2_PAGE_ROWS][20];
@@ -1015,12 +1018,44 @@ static uint32_t find_sc_row(uint32_t menu, uint32_t rows)
     return A7C2_SC_ROW;
 }
 
-static void set_label_from_src(void *dst_lbl, void *src_lbl) {
+/* v29: 原厂很多行值不是单一 resid，而是 VariantInfoArray（同一 resid 按机型/模式选择文本，
+ * 如 24M/32M、4K24/4K60）。只 copy resid 会显示资源表默认变体（A7C II 的 32M、4K60）。
+ * 这里同时复制源标签的 VariantInfoArray；按内容签名去重，避免每帧深拷贝造成堆抖动。 */
+static uint32_t label_variant_sig(uint32_t vp)
+{
+    uint32_t h = 2166136261u;
+    uint32_t begin, end, n, i;
+    h = (h ^ vp) * 16777619u;
+    begin = rd32(vp, 4u);
+    end = rd32(vp, 8u);
+    if (begin && end >= begin) {
+        n = (end - begin) / 36u;
+        if (n > 64u) n = 64u;
+        for (i = 0; i < n * 36u; i++)
+            h = (h ^ ((const volatile unsigned char *)begin)[i]) * 16777619u;
+    }
+    return h ? h : 1u;
+}
+
+static void set_label_from_src(volatile struct a7c2_state *s, uint32_t li, void *dst_lbl, void *src_lbl) {
     uint32_t rid = ((get_u32_fn)FN_LABEL_GET_RESID)(src_lbl);
     if (rid != 0xffffffffu && rid != 0u) {
+        uint32_t old_rid = rd32((uint32_t)dst_lbl, 0x2dcu);
+        uint32_t vp = rd32((uint32_t)src_lbl, 0x2d8u);
         ((u32_fn)FN_LABEL_SET_RESID)(dst_lbl, rid);
+        if (vp && (vp & 3u) == 0u) {
+            uint32_t sig = label_variant_sig(vp);
+            uint32_t dvp = rd32((uint32_t)dst_lbl, 0x2d8u);
+            if (li < A7C2_NUM_LABELS && (rid != old_rid || !dvp || s->lbl_var_sig[li] != sig)) {
+                ((variant_fn)FN_LABEL_SET_VARIANT)(dst_lbl, (const void *)vp);
+                s->lbl_var_sig[li] = sig;
+            }
+        } else if (li < A7C2_NUM_LABELS) {
+            s->lbl_var_sig[li] = 0u;
+        }
     } else {
         ((text_fn)FN_LABEL_SET_TEXT)(dst_lbl, "");
+        if (li < A7C2_NUM_LABELS) s->lbl_var_sig[li] = 0u;
     }
 }
 
@@ -2805,11 +2840,11 @@ static void draw_native_rows(volatile struct a7c2_state *s, uint32_t menu,
 
             place_label_scaled((void *)s->labels[LBL_ROW_NAME0 + r], 310, y + 12, 206, 30,
                                0.78f, 1.282f, C_WHITE);
-            set_label_from_src((void *)s->labels[LBL_ROW_NAME0 + r], (void *)(btn + 0x7c8u));
+            set_label_from_src(s, LBL_ROW_NAME0 + r, (void *)s->labels[LBL_ROW_NAME0 + r], (void *)(btn + 0x7c8u));
 
             place_label_scaled((void *)s->labels[LBL_ROW_VAL0 + r], 518, y + 12, 106, 30,
                                0.75f, 1.333f, is_foc ? C_WHITE : C_VAL);
-            set_label_from_src((void *)s->labels[LBL_ROW_VAL0 + r], (void *)(btn + 0xb60u));
+            set_label_from_src(s, LBL_ROW_VAL0 + r, (void *)s->labels[LBL_ROW_VAL0 + r], (void *)(btn + 0xb60u));
         } else {
             place_panel((void *)s->panels[PNL_ROW0 + r], -400, 0, 1, 1);
             place_label_scaled((void *)s->labels[LBL_ROW_NAME0 + r], -400, 0, 1, 1, 0.78f, 1.282f, C_DIM);
@@ -2847,7 +2882,7 @@ static void a7c2_draw(volatile struct a7c2_state *s, uint32_t mode, uint32_t men
     place_label_scaled((void *)s->labels[LBL_TOP_CAT], 12, 8, 360, 32, 0.88f, 1.136f, C_WHITE);
     if (in_pop) {
         uint32_t cur_btn = menu + 0x9350u + (row_sel > 0u ? (row_sel - 1u) : 0u) * 0x1118u;
-        set_label_from_src((void *)s->labels[LBL_TOP_CAT], (void *)(cur_btn + 0x7c8u));
+        set_label_from_src(s, LBL_TOP_CAT, (void *)s->labels[LBL_TOP_CAT], (void *)(cur_btn + 0x7c8u));
     } else {
         ((text_fn)FN_LABEL_SET_TEXT)((void *)s->labels[LBL_TOP_CAT], RAIL_TITLES[r_sel]);
         if (tab_sel == 7u && s->vpg >= 2u && s->vpg <= 5u) {
@@ -2995,7 +3030,7 @@ static void a7c2_draw(volatile struct a7c2_state *s, uint32_t mode, uint32_t men
 
                 place_label_scaled((void *)s->labels[LBL_ROW_NAME0 + r], 312, y + 12, 262, 30,
                                    0.82f, 1.220f, C_WHITE);
-                set_label_from_src((void *)s->labels[LBL_ROW_NAME0 + r], (void *)(popup + 0x1070u + r * 0x398u));
+                set_label_from_src(s, LBL_ROW_NAME0 + r, (void *)s->labels[LBL_ROW_NAME0 + r], (void *)(popup + 0x1070u + r * 0x398u));
 
                 place_label_scaled((void *)s->labels[LBL_ROW_VAL0 + r], 578, y + 12, 44, 30,
                                    0.78f, 1.282f, C_WHITE);
@@ -3082,11 +3117,11 @@ static void a7c2_draw(volatile struct a7c2_state *s, uint32_t mode, uint32_t men
 
             place_label_scaled((void *)s->labels[LBL_ROW_NAME0 + r], 310, y + 12, 206, 30,
                                0.78f, 1.282f, C_WHITE);
-            set_label_from_src((void *)s->labels[LBL_ROW_NAME0 + r], (void *)(btn + 0x7c8u));
+            set_label_from_src(s, LBL_ROW_NAME0 + r, (void *)s->labels[LBL_ROW_NAME0 + r], (void *)(btn + 0x7c8u));
 
             place_label_scaled((void *)s->labels[LBL_ROW_VAL0 + r], 518, y + 12, 106, 30,
                                0.75f, 1.333f, is_foc ? C_WHITE : C_VAL);
-            set_label_from_src((void *)s->labels[LBL_ROW_VAL0 + r], (void *)(btn + 0xb60u));
+            set_label_from_src(s, LBL_ROW_VAL0 + r, (void *)s->labels[LBL_ROW_VAL0 + r], (void *)(btn + 0xb60u));
         } else {
             place_panel((void *)s->panels[PNL_ROW0 + r], -400, 0, 1, 1);
             place_label_scaled((void *)s->labels[LBL_ROW_NAME0 + r], -400, 0, 1, 1, 0.78f, 1.282f, C_DIM);
@@ -3236,7 +3271,7 @@ static void a7c2_draw_sub(volatile struct a7c2_state *s, uint32_t mode, uint32_t
                 uint32_t popup = menu + 0xfb20u;
                 place_label_scaled((void *)s->labels[LBL_ROW_NAME0 + r], 114, y + 12, 390, 30,
                                    0.82f, 1.220f, C_WHITE);
-                set_label_from_src((void *)s->labels[LBL_ROW_NAME0 + r], (void *)(popup + 0x1070u + r * 0x398u));
+                set_label_from_src(s, LBL_ROW_NAME0 + r, (void *)s->labels[LBL_ROW_NAME0 + r], (void *)(popup + 0x1070u + r * 0x398u));
                 place_label_scaled((void *)s->labels[LBL_ROW_VAL0 + r], 550, y + 12, 64, 30,
                                    0.78f, 1.282f, C_WHITE);
                 ((text_fn)FN_LABEL_SET_TEXT)((void *)s->labels[LBL_ROW_VAL0 + r], is_act ? "OK" : "");
@@ -3244,10 +3279,10 @@ static void a7c2_draw_sub(volatile struct a7c2_state *s, uint32_t mode, uint32_t
                 uint32_t btn = menu + 0x9350u + r * 0x1118u;
                 place_label_scaled((void *)s->labels[LBL_ROW_NAME0 + r], 114, y + 12, 322, 30,
                                    0.80f, 1.25f, C_WHITE);
-                set_label_from_src((void *)s->labels[LBL_ROW_NAME0 + r], (void *)(btn + 0x7c8u));
+                set_label_from_src(s, LBL_ROW_NAME0 + r, (void *)s->labels[LBL_ROW_NAME0 + r], (void *)(btn + 0x7c8u));
                 place_label_scaled((void *)s->labels[LBL_ROW_VAL0 + r], 438, y + 12, 178, 30,
                                    0.76f, 1.316f, C_VAL);
-                set_label_from_src((void *)s->labels[LBL_ROW_VAL0 + r], (void *)(btn + 0xb60u));
+                set_label_from_src(s, LBL_ROW_VAL0 + r, (void *)s->labels[LBL_ROW_VAL0 + r], (void *)(btn + 0xb60u));
             }
         } else {
             place_panel((void *)s->panels[PNL_ROW0 + r], -400, 0, 1, 1);
@@ -4012,14 +4047,11 @@ static void a7c2_tick(void *self) {
         s->close_seen_ms = 0u;
         a7c2_hide_old_menu(s, menu, 1);
         if (s->layer) ((unary_fn)FN_LAYER_MOVE_LAST)(s->layer);
-        /* v28：电影模式下 sensor/encoder 正在使用时序表，热改会直接重启或把菜单踢掉。
-         * 原生逻辑要求先切回拍照模式再开启/关闭 OpenGate（E5=先切拍照）。*/
-        if (((int (*)(void))MT_MOVIE_MODE)()) {
-            s->og_err = 5u;
-            s->og_arm_ms = 0u;
-            s->og_pend_mode = 0u;
-            s->og_hold_until = now + 600u;
-        } else if (rq == 1u) {
+        /* v29：撤掉 v28 的 MT_MOVIE_MODE 判断。CmnForUseMultipleViewStatus::getMovieModeStatus()
+         * 是“菜单里是否存在电影模式项”的能力标志（与 getWBExistenceStatus 同类），不是当前
+         * 拍摄模式；它在拍照模式下也返回 1，导致 OpenGate 永远走 E5 不执行。
+         * OpenGate 仍按说明：先在拍照模式打开，再切电影 4K24/HD24。*/
+        if (rq == 1u) {
             /* v24：超采路线会改写/占用 timing 与 YC 表，导致 OpenGate 预扫找不到原厂 rt_t18（E5）。
              * 开启 OG 前先退回原厂读取路线（不改变当前拍摄模式，仅撤掉超采补丁）。*/
             if (s->k6_on) { (void)k6_apply(0); s->k6_on = 0u; }

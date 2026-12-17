@@ -220,3 +220,19 @@ v16 改动：
   - v28 测试中 OpenGate 仍未执行，v29 暂时撤掉 `getMovieModeStatus()` 门禁以排除拦截，保留 v28 其余安全修复。**待验证更正**：旧版 `触控实现.md` 记录该函数在机身实测为拍照档 0 / 视频档 1（读全局 bit11），说明它可能是真实电影模式状态而非菜单能力标志；若撤掉后仍不执行，需查 `og_rt_scan` 扫描/E5 等原因，并最终补回可靠的模式门禁。详见 `docs/A7C_FW200_操作逻辑与底层执行链路.md` 6.4 节。
   - 修复显示值为 A7C II 规格（`RAW 32M`、`4K 60`）：原厂动态行值用 `VariantInfoArray` 按机型/设置选文本，旧代码只复制 resid 得到资源表默认变体。新增 `GEN_Label::setVariantInfo`（libObj ELF 0x3E85DC → 调用地址 +1）同步源标签变体数组；按 `VariantInfoArray` 内容签名（vptr + vector 元素 FNV）去重，仅在 rid/变体变化时深拷贝，避免每帧堆分配。
   - 成品：`MenuA7C2_200.mod` 53,576 B，code 52,872 B，bss 81,920 B，hooks=1；sha256 `EF949AD640FC7FE86D9427EF9A1661D380EAEF58BF7F848DA952394513366FF8`；`validate_payload.py` 通过；已写入 `H:\mods\MenuA7C2_200.mod` 并 flush 回读一致。源码备份 `work\menu_a7c2_sfx200_v29.c`，mod 备份 `work\MenuA7C2_200_v29_backup.mod`。
+
+## v30 修复 OpenGate 重启 / 底部黑屏 / 按键状态机重做（2026-12-17）
+
+用户实机反馈 v29：① 点 OpenGate 4K 或 1080p 全部直接重启；② 打开菜单时屏幕最下面黑掉近一半；③ 要求按 A7C 官方逻辑把交互按键重做一遍。
+
+- **OpenGate 门禁恢复与双保险**：v29 恢复并确认 `CmnForUseMultipleViewStatus::getMovieModeStatus()`（`viewUnified2+0x4a173c`）读取的是当前电影模式状态（拍照 0 / 视频档 1），v29 将其误判为“菜单能力标志”而删门禁是错的。v30 新增 `og_is_movie_or_rec()`：`getMovieModeStatus()!=0 || CmnRecUtil::getMovRecSts()>0`（`viewUnified2+0x479cbc`，拍照 -1/0、电影档 1、录制中 2）。在 `og_toggle()` 点击时和 tick 执行 `og_req==1` 前各检查一次；命中则置 `og_err=5`（值列显示“先切拍照”，错误色），不再热改 sensor timing。关闭 OpenGate 不设门禁。
+- **底部黑屏修复（variant 复制风暴）**：反汇编 `GEN_Label::setText(unsigned)`（libObj 0x3E946C）确认 rid 变化时会释放并清空 `+0x2d8` 的 `VariantInfoArray`，`setVariantInfo`（0x3E85DC）会 malloc/深拷贝数组并通过 `TextSprite::setString(VariantInfoArray*)`（0x62C012，写 TextSprite+0xa0）挂接。v29 的签名把 `vp` 指针与元素 36B 原始字节（含 `libra::String` 堆指针）都算入 FNV，原生刷新重建变体数组时签名每帧变化，导致每帧对十几个标签深拷贝/堆分配字体纹理重建，打开菜单后下半屏渲染被拖死。v30：只对 7 个值标签 `LBL_ROW_VAL0..+6` 同步 variant（名称标签只 `setText(rid)`）；`label_variant_sig` 只哈希每个 36B 元素的 `+0` 类型、`+4` resid、`+32` 数值（不哈希指针/键字符串对象）；150ms 节流，首次挂接/rid 变化立即复制；状态尾部新增 `last_var_ms`。
+- **按键状态机按官方逻辑重做**：
+  - 钩子可见时吞掉 `0x15010000..0x15010fff` 整段功能键层：方向/滚轮累积 `pending_v/h`，ENTER→`pending_ok`，MENU→`pending_menu`；
+  - 新反查事件 ID：Fn press `0x15010192` / rel `0x15010191`，Play press `0x150100e2` / rel `0x150100e1`（Delete 0x15010182/181、AEL 0x15010122/121、AF-ON 0x15010172/171、AF/MF 0x15010162/161、C1 0x15010032/31 等一并列出）；
+  - Fn：钩子 150ms 去抖置 `pending_fn`；tick 中不再开关快捷 Fn 面板，改为切到下一个顶层页签（`RAIL_TO_TAB` 下一个可用 tab，`set_selected_index(root,tgt)+sync_refresh_full+重新隐藏老菜单`，下一 tick 干净重绘）；二级页中 Fn 先 `a7c2_sub_go_back` 退回主菜单；
+  - Play：钩子置 `pending_play`；tick 用 `a7c2_set_visible(0)+原生 MENU press` 干净关菜单，置 `play_phase=1/play_at_ms=now+230`，到点再 `push_key_native(KEY_PLAY_PRESS)` 切回放界面，避免老菜单闪现或卡死；
+  - MENU：popup 取消/回退不变；主菜单内新增逐级返回——快捷 Fn 面板先关面板，插件虚拟页 `vpg>=2` 先回 `vpg=1`，否则关闭菜单；
+  - 其余功能键（AF-ON、AEL、AF/MF、C1/C2、Delete、MOVIE、镜头自定义 Fn 等）菜单内全部吞掉禁用；`0x15010xxx` 之外模式拨盘/快门/电源仍放行给原生；
+  - 状态尾部新增 `pending_play/play_phase/play_at_ms/last_var_ms`（BSS 静态断言通过）。
+- 构建：`MenuA7C2_200.mod` 55,272 B，code 54,556 B，bss 81,920 B，hooks=1；sha256 `B4CA4F9BBB31A1C527FE0FF420C3ACB3E3787D5FF061F0C525542EAA58982E21`；`validate_payload.py` 通过；已写入 `H:\mods\MenuA7C2_200.mod` 并回读一致。源码备份 `work\menu_a7c2_sfx200_v30.c`，mod 备份 `work\MenuA7C2_200_v30_backup.mod`。

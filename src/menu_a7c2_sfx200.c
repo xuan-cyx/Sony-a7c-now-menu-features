@@ -104,7 +104,8 @@
 #define MT_POPUP_CONFIRM    (VU2_REF_BASE + 0x007e2f1bu)      /* 2.00 = 0x15dc8f1b (MTF +0xbcc) */
 #define MT_POPUP_GET_COUNT  (VU2_REF_BASE + 0x007e2f75u)      /* 2.00 = 0x15dc8f75 (MTF +0xbb0) */
 #define MT_FN_EXISTS        (VU2_REF_BASE + 0x004a15d1u)      /* getFnMenuExistenceStatus */
-#define MT_MOVIE_MODE       (VU2_REF_BASE + 0x004a173du)      /* getMovieModeStatus：电影模式热改时序会重启 */
+#define MT_MOVIE_MODE       (VU2_REF_BASE + 0x004a173du)      /* getMovieModeStatus：当前是否在电影模式 */
+#define MT_MOV_REC_STS      (VU2_REF_BASE + 0x00479cbcu)      /* CmnRecUtil::getMovRecSts：-1/0 拍照，1 电影模式，2 录制中 */
 
 #define CC_REF_BASE         0x17000000u
 #define MT_VT_SETTING_NODE  (CC_REF_BASE + 0x00ea7fd8u)       /* _ZTV18CmnViewSettingNode+8 */
@@ -127,6 +128,10 @@
 #define KEY_WHEEL_CCW       0x150100a2u
 #define KEY_MENU_PRESS      0x150100f2u
 #define KEY_MENU_REL        0x150100f1u
+#define KEY_FN_PRESS        0x15010192u
+#define KEY_FN_REL          0x15010191u
+#define KEY_PLAY_PRESS      0x150100e2u
+#define KEY_PLAY_REL        0x150100e1u
 
 enum {
     PNL_BG = 0,
@@ -214,7 +219,7 @@ struct a7c2_state {
     int32_t  pending_h;
     uint32_t pending_ok;
     uint32_t pending_menu;
-    uint32_t pending_fn;      /* v23: 未知自定义键按下 → 开关快捷 Fn 面板 */
+    uint32_t pending_fn;      /* v30: 物理 Fn 键按下 → 切下一个顶层页签 */
     uint32_t fn_key_ms;       /* v23: 未知键去抖（按下/抬起成对到达只翻一次） */
     uint32_t last_mode;       /* 1 = main, 2 = popup */
     uint32_t last_tab;
@@ -346,6 +351,11 @@ struct a7c2_state {
     /* ---- v28：OpenGate 安全应用/原生菜单重开 ---- */
     uint32_t og_reopen_at;    /* 应用后原生菜单若被视频表刷新关掉，定时发 MENU 重开 */
     uint32_t og_reopen_tries;
+    /* ---- v30：按键状态机重建 + variant 复制节流 ---- */
+    uint32_t pending_play;    /* Play 键按下：干净退出菜单后延时切回放 */
+    uint32_t play_phase;      /* 1 = 等待注入原生 Play */
+    uint32_t play_at_ms;      /* 注入 Play 的时间点 */
+    uint32_t last_var_ms;     /* 上一次 variant 深拷贝时间（节流） */
 };
 
 _Static_assert(sizeof(struct a7c2_state) <= 81920u, "a7c2_state fits --bss 81920");
@@ -813,12 +823,26 @@ uint32_t a7c2_evq_push_hook(void *queue, void *ev) {
             if (id == KEY_UP_REL || id == KEY_DOWN_REL ||
                 id == KEY_LEFT_REL || id == KEY_RIGHT_REL ||
                 id == KEY_ENTER_REL || id == KEY_MENU_REL)  { return 0u; }
-            /* v27：菜单打开时原生逻辑是把 Fn / AF-ON / C1 / C2 等按键禁用，
-             * Play 按键则切换播放/拍摄界面。之前把 0x150100xx 其余键全部吃掉并映射成
-             * 快捷 Fn 面板，导致 Fn/AF-ON/Play 乱跳甚至重启。
-             * 现在只拦截新菜单使用的方向/滚轮/OK/MENU 键，其余按键原样放行给原生
-             * EventQueue（用 pass_key 保证多跳 push 不会被本 hook 再次吞掉），
-             * 由原生菜单视图自己处理禁用与 Play 切换。*/
+            /* v30：菜单打开时按 A7C 官方逻辑重建按键状态机。
+             * 0x15010000..0x15010fff 是功能键层（Fn/Play/C1/C2/AF-ON/AEL/AF-MF/Delete/
+             * 录像/自定义键等）；菜单打开时除下面显式处理的 Fn/Play 外，原生一律禁用，
+             * 整段吞掉，避免任何未知自定义键把屏外的原生菜单对象/页面唤出来。*/
+            if ((id & 0xfffff000u) == 0x15010000u) {
+                if (id == KEY_FN_PRESS) {
+                    uint32_t t = now_ms();
+                    if (!s->fn_key_ms || (uint32_t)(t - s->fn_key_ms) >= 150u) {
+                        s->fn_key_ms = t ? t : 1u;
+                        s->pending_fn = 1u;
+                    }
+                    return 0u;
+                }
+                if (id == KEY_FN_REL) return 0u;
+                if (id == KEY_PLAY_PRESS) { s->pending_play = 1u; return 0u; }
+                if (id == KEY_PLAY_REL) return 0u;
+                /* 其余功能键/自定义键（含镜头 Fn、AF-ON、AEL、C1/C2、删除、录像键等）菜单内禁用 */
+                return 0u;
+            }
+            /* 0x15010xxx 之外的键（模式拨盘/快门/电源等）仍原样放行 */
             s->pass_id = id;
             s->pass_until_ms = now_ms() + 120u;
             s->pass_key = 1u;
@@ -1021,41 +1045,56 @@ static uint32_t find_sc_row(uint32_t menu, uint32_t rows)
 /* v29: 原厂很多行值不是单一 resid，而是 VariantInfoArray（同一 resid 按机型/模式选择文本，
  * 如 24M/32M、4K24/4K60）。只 copy resid 会显示资源表默认变体（A7C II 的 32M、4K60）。
  * 这里同时复制源标签的 VariantInfoArray；按内容签名去重，避免每帧深拷贝造成堆抖动。 */
+/* v30: 只对语义字段做签名（类型/resid/数值），不把 vp 指针和 libra::String 的
+ * 堆指针算进去；否则原生每次刷新队列重建，签名每帧都变，会触发每帧深拷贝把渲染拖死。 */
 static uint32_t label_variant_sig(uint32_t vp)
 {
     uint32_t h = 2166136261u;
     uint32_t begin, end, n, i;
-    h = (h ^ vp) * 16777619u;
     begin = rd32(vp, 4u);
     end = rd32(vp, 8u);
     if (begin && end >= begin) {
         n = (end - begin) / 36u;
         if (n > 64u) n = 64u;
-        for (i = 0; i < n * 36u; i++)
-            h = (h ^ ((const volatile unsigned char *)begin)[i]) * 16777619u;
+        h = (h ^ n) * 16777619u;
+        for (i = 0; i < n; i++) {
+            uint32_t e = begin + i * 36u;
+            h = (h ^ rd32(e, 0u)) * 16777619u;
+            h = (h ^ rd32(e, 4u)) * 16777619u;
+            h = (h ^ rd32(e, 32u)) * 16777619u;
+        }
     }
     return h ? h : 1u;
 }
 
+/* v30: 只有值标签 (LBL_ROW_VAL0..+6) 才需要 variant；名字标签直接用 rid。
+ * 深拷贝加 150ms 节流：首次挂接或 rid 变化立即复制，内容变化最多每 150ms 一次。 */
 static void set_label_from_src(volatile struct a7c2_state *s, uint32_t li, void *dst_lbl, void *src_lbl) {
     uint32_t rid = ((get_u32_fn)FN_LABEL_GET_RESID)(src_lbl);
+    int is_val = (li >= LBL_ROW_VAL0 && li < LBL_ROW_VAL0 + A7C2_SET_ROWS);
     if (rid != 0xffffffffu && rid != 0u) {
         uint32_t old_rid = rd32((uint32_t)dst_lbl, 0x2dcu);
-        uint32_t vp = rd32((uint32_t)src_lbl, 0x2d8u);
+        uint32_t vp = is_val ? rd32((uint32_t)src_lbl, 0x2d8u) : 0u;
         ((u32_fn)FN_LABEL_SET_RESID)(dst_lbl, rid);
-        if (vp && (vp & 3u) == 0u) {
-            uint32_t sig = label_variant_sig(vp);
+        if (is_val && vp && (vp & 3u) == 0u) {
             uint32_t dvp = rd32((uint32_t)dst_lbl, 0x2d8u);
-            if (li < A7C2_NUM_LABELS && (rid != old_rid || !dvp || s->lbl_var_sig[li] != sig)) {
-                ((variant_fn)FN_LABEL_SET_VARIANT)(dst_lbl, (const void *)vp);
-                s->lbl_var_sig[li] = sig;
+            uint32_t sig = label_variant_sig(vp);
+            int changed = (rid != old_rid) || !dvp || (s->lbl_var_sig[li] != sig);
+            if (changed) {
+                uint32_t t = now_ms();
+                if (rid != old_rid || !dvp || !s->last_var_ms ||
+                    (uint32_t)(t - s->last_var_ms) >= 150u) {
+                    ((variant_fn)FN_LABEL_SET_VARIANT)(dst_lbl, (const void *)vp);
+                    s->lbl_var_sig[li] = sig;
+                    s->last_var_ms = t ? t : 1u;
+                }
             }
-        } else if (li < A7C2_NUM_LABELS) {
+        } else if (is_val) {
             s->lbl_var_sig[li] = 0u;
         }
     } else {
         ((text_fn)FN_LABEL_SET_TEXT)(dst_lbl, "");
-        if (li < A7C2_NUM_LABELS) s->lbl_var_sig[li] = 0u;
+        if (is_val) s->lbl_var_sig[li] = 0u;
     }
 }
 
@@ -2444,9 +2483,28 @@ static int og_apply(int on, int want_mode)
     return rc;
 }
 
+/* v30: 电影模式 / 录制中热改 sensor timing 表必重启；开启前必须回到拍照档。
+ * getMovieModeStatus() 是“当前是否电影模式”，不是“菜单是否含电影项”的能力标志；
+ * 再用 CmnRecUtil::getMovRecSts() 做第二道保险（>0 = 电影模式或录制中）。 */
+static int og_is_movie_or_rec(void)
+{
+    int (*mm)(void) = (void *)MT_MOVIE_MODE;
+    int (*rs)(void) = (void *)MT_MOV_REC_STS;
+    if (mm && mm() != 0) return 1;
+    if (rs && rs() > 0) return 1;
+    return 0;
+}
+
 static void og_toggle(volatile struct a7c2_state *s, uint32_t now, uint32_t mode)
 {
     if (s->og_req) return;   /* 已有请求在排队：忽略连点 */
+    if (!s->og_on && mode && og_is_movie_or_rec()) {
+        /* 明确提示“先切拍照”，不再把致命热改排进 tick */
+        s->og_err = 5u;
+        s->og_arm_ms = 0u;
+        s->og_pend_mode = 0u;
+        return;
+    }
     if (s->og_on) {
         s->og_req = 2u;
         s->og_req_mode = s->og_mode ? s->og_mode : 1u;
@@ -3415,11 +3473,16 @@ static void a7c2_sub_tick(volatile struct a7c2_state *s, uint32_t menu, uint32_t
         }
     } else {
         if (s->pending_fn) {
+            /* v30：Fn 在二级页里先退回主菜单（下一 tick 再按 Fn 切页签），
+             * 同时发原生 MENU 让屏外原生行集回到主列表。 */
             s->pending_fn = 0u;
-            s->fn_open = s->fn_open ? 0u : 1u;
-            s->ui_sel = 0u;
-            s->last_mode = 0u;
-            need_redraw = 1;
+            s->fn_open = 0u;
+            if (s->sub_depth > 1u) {
+                s->sub_depth = 1u;
+                s->sub_node = s->sub_stack[0];
+            }
+            a7c2_sub_go_back(s, menu, now);
+            return;
         }
         if (s->fn_open && (pv != 0 || ph != 0 || pok)) {
             if (pv != 0) {
@@ -3734,6 +3797,12 @@ static void a7c2_tick(void *self) {
     if ((now - s->last_tick_ms) < 8u) return;
     s->last_tick_ms = now;
 
+    /* v30：菜单内按 Play 的延迟第二步：菜单关闭动画走完后再注入原生 Play，切回放界面 */
+    if (s->play_phase && (int32_t)(now - s->play_at_ms) >= 0) {
+        s->play_phase = 0u;
+        push_key_native(s, KEY_PLAY_PRESS);
+    }
+
     {
         uint32_t sec = now / 1000u;
         if (sec != s->hb_sec) {
@@ -3753,6 +3822,24 @@ static void a7c2_tick(void *self) {
     uint32_t menu = 0u;
     uint32_t mode = detect_menu_mode(s, &menu);
     if (s->trace_cnt < 20u) a7c2_trace(s, "TIN", mode);
+
+    /* v30：Play 键：用原生 MENU 干净关闭菜单（不闪老菜单/不卡死），
+     * 延时 230ms 再注入原生 Play press 进入回放界面。 */
+    if (s->pending_play) {
+        s->pending_play = 0u;
+        s->pending_v = 0; s->pending_h = 0; s->pending_ok = 0u;
+        s->pending_menu = 0u; s->pending_fn = 0u;
+        s->sub_active = 0u; s->sub_depth = 0u; s->sub_node = 0u;
+        s->in_sub = 0; s->fn_open = 0u;
+        a7c2_set_visible(s, 0u, 0);
+        if (menu) push_key_native(s, KEY_MENU_PRESS);
+        s->play_phase = 1u;
+        s->play_at_ms = now + 230u;
+        s->cooldown_until = now + 300u;
+        s->last_mode = 0u;
+        a7c2_trace_ev(s, "PLAYKEY", menu);
+        return;
+    }
 
     if (s->sub_active) {
         uint32_t smenu = menu ? menu : s->hidden_menu;
@@ -4047,11 +4134,15 @@ static void a7c2_tick(void *self) {
         s->close_seen_ms = 0u;
         a7c2_hide_old_menu(s, menu, 1);
         if (s->layer) ((unary_fn)FN_LAYER_MOVE_LAST)(s->layer);
-        /* v29：撤掉 v28 的 MT_MOVIE_MODE 判断。CmnForUseMultipleViewStatus::getMovieModeStatus()
-         * 是“菜单里是否存在电影模式项”的能力标志（与 getWBExistenceStatus 同类），不是当前
-         * 拍摄模式；它在拍照模式下也返回 1，导致 OpenGate 永远走 E5 不执行。
-         * OpenGate 仍按说明：先在拍照模式打开，再切电影 4K24/HD24。*/
-        if (rq == 1u) {
+        /* v30：恢复 v28 的电影模式门禁（v29 误判 getMovieModeStatus 为能力标志删掉了）。
+         * 在拍照档打开 OpenGate，再切到电影 4K24/HD24 录制；在电影档/录制中热改
+         * sensor timing 直接重启，因此在执行前再查一次，被拦时明确显示“先切拍照”。*/
+        if (rq == 1u && og_is_movie_or_rec()) {
+            s->og_on = 0u;
+            s->og_mode = 0u;
+            s->og_err = 5u;
+            s->og_hold_until = now + 800u;
+        } else if (rq == 1u) {
             /* v24：超采路线会改写/占用 timing 与 YC 表，导致 OpenGate 预扫找不到原厂 rt_t18（E5）。
              * 开启 OG 前先退回原厂读取路线（不改变当前拍摄模式，仅撤掉超采补丁）。*/
             if (s->k6_on) { (void)k6_apply(0); s->k6_on = 0u; }
@@ -4120,10 +4211,24 @@ static void a7c2_tick(void *self) {
             s->cooldown_until = now + 20u;
             return;
         }
-        a7c2_set_visible(s, 0u, 0);
-        push_key_native(s, KEY_MENU_PRESS);
-        s->cooldown_until = now + 50u;
-        return;
+        /* v30：MENU 按官方逻辑逐级返回：快捷 Fn 面板 → 插件虚拟页 → 关闭菜单 */
+        if (s->fn_open) {
+            s->fn_open = 0u;
+            s->last_mode = 0u;
+            s->pending_fn = 0u;
+            need_redraw = 1;
+        } else if (tab_sel == 7u && s->vpg >= 2u) {
+            s->vpg = 1u;
+            s->ui_sel = 0u;
+            s->last_mode = 0u;
+            s->pending_fn = 0u;
+            need_redraw = 1;
+        } else {
+            a7c2_set_visible(s, 0u, 0);
+            push_key_native(s, KEY_MENU_PRESS);
+            s->cooldown_until = now + 50u;
+            return;
+        }
     }
 
     int32_t pv = s->pending_v;
@@ -4158,15 +4263,34 @@ static void a7c2_tick(void *self) {
         }
     } else {
         int handled = 0;
-        /* v23：未知自定义键（镜头 Fn / C1 / C2 等）开关快捷 Fn 面板 */
+        /* v30：物理 Fn 键按官方逻辑切到下一个顶层页签（原先是开关快捷 Fn 面板，会导致
+         * 与按键语义冲突）。切换后下一 tick 重新解析，干净重绘。*/
         if (s->pending_fn) {
             s->pending_fn = 0u;
-            s->fn_open = s->fn_open ? 0u : 1u;
-            s->ui_sel = 0u;
-            s->last_mode = 0u;
-            s->need_rehide = 1u;
-            need_redraw = 1;
-            a7c2_trace_ev(s, "PEND_FN", s->fn_open);
+            s->fn_open = 0u;
+            int switched = 0;
+            int32_t rail = (int32_t)tab_to_rail(tab_sel);
+            for (int tries = 0; tries < (int)A7C2_MAX_TABS; tries++) {
+                rail++;
+                if (rail >= (int32_t)A7C2_MAX_TABS) rail = 0;
+                unsigned tgt = RAIL_TO_TAB[rail];
+                if (tgt > tabs) continue;
+                *(volatile uint8_t *)(menu + 0x1d8u) = 0u;
+                if (set_selected_index(root, tgt) == 1) {
+                    sync_refresh_full(menu);
+                    s->hidden_menu = 0u; s->need_rehide = 1u;
+                    a7c2_hide_old_menu(s, menu, 1);
+                    s->vpg = 1u; s->ui_sel = 0u;
+                    if (tgt == 7u) s->sfx_dirty = 1u;
+                    s->last_tab = 0u; s->last_page = 0u; s->last_row = 0u;
+                    s->last_mode = 0u;
+                    s->cooldown_until = now + 20u;
+                    switched = 1;
+                    break;
+                }
+            }
+            a7c2_trace_ev(s, "FNKEY", tab_sel);
+            if (switched) return;
         }
         /* v23：非插件页上的快捷 Fn 面板也支持硬件方向 + OK 操作 */
         if (!handled && s->fn_open && tab_sel != 7u && (pv != 0 || ph != 0 || pok)) {

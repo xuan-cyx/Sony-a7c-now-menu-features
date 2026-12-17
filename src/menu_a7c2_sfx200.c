@@ -805,18 +805,18 @@ uint32_t a7c2_evq_push_hook(void *queue, void *ev) {
             if (id == KEY_UP_REL || id == KEY_DOWN_REL ||
                 id == KEY_LEFT_REL || id == KEY_RIGHT_REL ||
                 id == KEY_ENTER_REL || id == KEY_MENU_REL)  { return 0u; }
-            /* v22: 菜单显示期间把其余 0x150100xx 自定义按键/镜头 Fn 键也吃掉，
-             * 避免事件落到被移出屏幕的原生菜单，导致“暂时无法进行”弹窗或跳回原菜单。
-             * v23：不再全吞——按 250ms 去抖后把第一次按下映射为“开关快捷 Fn 面板”，
-             * 让镜头 Fn / C1 / C2 等自定义键在菜单里也有可见反馈（按下+抬起只翻一次）。*/
-            if ((id & 0xFFFFFF00u) == 0x15010000u) {
-                uint32_t kt = now_ms();
-                if ((int32_t)(kt - s->fn_key_ms) > 250 || s->fn_key_ms == 0u) {
-                    s->fn_key_ms = kt ? kt : 1u;
-                    s->pending_fn = 1u;
-                }
-                return 0u;
-            }
+            /* v27：菜单打开时原生逻辑是把 Fn / AF-ON / C1 / C2 等按键禁用，
+             * Play 按键则切换播放/拍摄界面。之前把 0x150100xx 其余键全部吃掉并映射成
+             * 快捷 Fn 面板，导致 Fn/AF-ON/Play 乱跳甚至重启。
+             * 现在只拦截新菜单使用的方向/滚轮/OK/MENU 键，其余按键原样放行给原生
+             * EventQueue（用 pass_key 保证多跳 push 不会被本 hook 再次吞掉），
+             * 由原生菜单视图自己处理禁用与 Play 切换。*/
+            s->pass_id = id;
+            s->pass_until_ms = now_ms() + 120u;
+            s->pass_key = 1u;
+            uint32_t passed = a7c2_orig_evq_push(queue, ev);
+            s->pass_key = 0u;
+            return passed;
         }
     }
     return a7c2_orig_evq_push(queue, ev);

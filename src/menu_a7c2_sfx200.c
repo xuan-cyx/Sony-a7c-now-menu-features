@@ -132,6 +132,12 @@
 #define KEY_FN_REL          0x15010191u
 #define KEY_PLAY_PRESS      0x150100e2u
 #define KEY_PLAY_REL        0x150100e1u
+/* v33：A7C 快门按键。固件键映射表把原始键码 0x2/0x1d2/0x1c000003 映射到事件基址
+ * 0x15010010（不是其他机型的 0x...20/0x...30，那两个在 A7C 上是 MOVIE/C1）。
+ * InputService 统一编码：半按 S1 按下 = base+2，全按 S2 按下 = base+4，松开 = base+1。*/
+#define KEY_SHUTTER_REL     0x15010011u
+#define KEY_SHUTTER_HALF    0x15010012u
+#define KEY_SHUTTER_FULL    0x15010014u
 
 enum {
     PNL_BG = 0,
@@ -356,6 +362,13 @@ struct a7c2_state {
     uint32_t play_phase;      /* 1 = 等待注入原生 Play */
     uint32_t play_at_ms;      /* 注入 Play 的时间点 */
     uint32_t last_var_ms;     /* 上一次 variant 深拷贝时间（节流） */
+    /* ---- v33：菜单内快门退出（轻按 S1 / 全按 S2 → 干净关菜单回拍摄界面）---- */
+    uint32_t pending_shutter_exit; /* 1 = 钩子收到快门按下，待 tick 清理并关闭菜单 */
+    uint32_t shutter_guard_until;  /* 退出这一轮快门的后续事件吞到松键/超时为止 */
+    uint32_t exit_hold_until;      /* 关菜单过渡期：保持覆盖层隐藏、原生菜单屏外 */
+    uint32_t shutter_rel_seen;     /* 本次快门已松开（快速轻点：tick 关菜单前就收到 release） */
+    uint32_t exit_retry_at;        /* 弹出选项抽屉时第一次 MENU 只关抽屉，定时补发关菜单 */
+    uint32_t exit_retries;         /* 快门退出时剩余补关次数 */
     /* ---- v31：交互体感优化（绘制缓存 / 文本缓存 / 拖动节流 / 去除冷却锁）---- */
     uint32_t pnl_xy[A7C2_NUM_PANELS];      /* 上次 setPos 的 x,y（int16 打包） */
     uint32_t pnl_wh[A7C2_NUM_PANELS];      /* 上次 setSize 的 w,h（int16 打包） */
@@ -811,6 +824,13 @@ static int uint_append(char *dst, int pos, int cap, uint32_t v, int pad2) {
  * （绝对 0x065987fe，入口指令 90b583b000af04467960 与 2.03 逐字节相同，且正好在
  * EventManager::push 0x89a0bd 前 0x18bf，与 2.03 的 0x18be 偏移吻合）。
  * 钩子只在我们图层可见（或让出等恢复）时吃掉方向/OK/MENU 键交给 tick 处理。*/
+static int a7c2_is_shutter_evt(uint32_t id) {
+    return ((id & 0xfffffff0u) == 0x15010010u);
+}
+static int a7c2_is_shutter_rel(uint32_t id) {
+    return a7c2_is_shutter_evt(id) && ((id & 0xfu) == 1u);
+}
+
 extern uint32_t a7c2_orig_evq_push(void *queue, void *ev);
 uint32_t a7c2_evq_push_hook(void *queue, void *ev) {
     volatile struct a7c2_state *s = A7C2_STATE;
@@ -821,6 +841,16 @@ uint32_t a7c2_evq_push_hook(void *queue, void *ev) {
                 return a7c2_orig_evq_push(queue, ev);
             }
             s->pass_id = 0u;
+        }
+        if (s->shutter_guard_until) {
+            if ((int32_t)(now_ms() - s->shutter_guard_until) >= 0) {
+                s->shutter_guard_until = 0u;
+            } else if (a7c2_is_shutter_evt(id)) {
+                /* v33：菜单已由 tick 关闭后，这一轮物理快门的后续事件（S2/松开）
+                 * 继续吞掉，避免回到取景后误触发拍照或留下半按状态；松开即解除保护。*/
+                if (a7c2_is_shutter_rel(id)) s->shutter_guard_until = 0u;
+                return 0u;
+            }
         }
         if (s->in_sub == 2 && !s->visible) {
             if (id == KEY_MENU_PRESS || id == KEY_ENTER_PRESS) s->sub_resume_ms = 1u;
@@ -837,6 +867,29 @@ uint32_t a7c2_evq_push_hook(void *queue, void *ev) {
             if (id == KEY_UP_REL || id == KEY_DOWN_REL ||
                 id == KEY_LEFT_REL || id == KEY_RIGHT_REL ||
                 id == KEY_ENTER_REL || id == KEY_MENU_REL)  { return 0u; }
+            /* v33：快门（S1 半按 / S2 全按）。按原厂菜单逻辑，菜单打开时按快门
+             * 直接回到拍摄界面。这里不能在下面 0x15010000 功能键层里随手吞掉：
+             * 快门事件（0x15010012/14/11）也落在该前缀内，之前被整段吞掉导致
+             * 底层快门状态与 UI 失配，卡死并重启。改为本地挂起，由 tick 走已经
+             * 验证稳定的“隐藏覆盖层 + 原生 MENU 关闭”路径干净退出。*/
+            if (a7c2_is_shutter_evt(id)) {
+                if (a7c2_is_shutter_rel(id)) {
+                    if (s->pending_shutter_exit) s->shutter_rel_seen = 1u;
+                    return 0u;
+                }
+                {
+                    uint32_t t = now_ms();
+                    if (!s->pending_shutter_exit) {
+                        s->pending_shutter_exit = 1u;
+                        s->shutter_rel_seen = 0u;
+                        s->shutter_guard_until = t + 500u;
+                        s->pending_play = 0u;
+                        s->play_phase = 0u;
+                    }
+                    a7c2_trace_ev(s, "SHUTKEY", id);
+                }
+                return 0u;
+            }
             /* v30：菜单打开时按 A7C 官方逻辑重建按键状态机。
              * 0x15010000..0x15010fff 是功能键层（Fn/Play/C1/C2/AF-ON/AEL/AF-MF/Delete/
              * 录像/自定义键等）；菜单打开时除下面显式处理的 Fn/Play 外，原生一律禁用，
@@ -851,7 +904,7 @@ uint32_t a7c2_evq_push_hook(void *queue, void *ev) {
                     return 0u;
                 }
                 if (id == KEY_FN_REL) return 0u;
-                if (id == KEY_PLAY_PRESS) { s->pending_play = 1u; return 0u; }
+                if (id == KEY_PLAY_PRESS) { s->pending_play = 1u; s->pending_shutter_exit = 0u; s->shutter_rel_seen = 0u; return 0u; }
                 if (id == KEY_PLAY_REL) return 0u;
                 /* 其余功能键/自定义键（含镜头 Fn、AF-ON、AEL、C1/C2、删除、录像键等）菜单内禁用 */
                 return 0u;
@@ -3929,10 +3982,66 @@ static void a7c2_tick(void *self) {
     uint32_t mode = detect_menu_mode(s, &menu);
     if (s->trace_cnt < 20u) a7c2_trace(s, "TIN", mode);
 
+    /* v33：快门退出。菜单打开时按快门（轻按 S1 / 全按 S2）按原厂逻辑直接回拍摄界面：
+     * 先清掉全部菜单/子页/快捷 Fn/触摸瞬态，再隐藏覆盖层并用原生 MENU 干净关闭原生菜单
+     * （与 MENU 顶层关闭、Play 退出同一条已验证稳定的路径），不向原生注入任何快门事件，
+     * 避免误拍或半按卡住。过渡期内保持旧菜单屏外，防止闪回。*/
+    if (s->pending_shutter_exit) {
+        s->pending_shutter_exit = 0u;
+        s->pending_play = 0u; s->play_phase = 0u;
+        s->pending_v = 0; s->pending_h = 0; s->pending_ok = 0u;
+        s->pending_menu = 0u; s->pending_fn = 0u;
+        s->sub_active = 0u; s->sub_depth = 0u; s->sub_node = 0u;
+        s->sub_resume_ms = 0u; s->sub_miss_ms = 0u; s->sub_wait_ms = 0u;
+        s->in_sub = 0; s->fn_open = 0u;
+        s->drag_mode = 0u; s->touching = 0u; s->pressed_hit = HIT_NONE;
+        s->last_mode = 0u; s->last_row = 0u; s->last_page = 0u;
+        s->shutter_guard_until = s->shutter_rel_seen ? 0u : (now + 500u);
+        s->shutter_rel_seen = 0u;
+        s->exit_hold_until = now + (mode == 2u ? 420u : 320u);
+        s->exit_retry_at = now + 130u;
+        s->exit_retries = (mode == 2u) ? 2u : 0u;
+        a7c2_set_visible(s, 0u, 0);
+        if (menu) push_key_native(s, KEY_MENU_PRESS);
+        s->cooldown_until = now + 300u;
+        a7c2_trace_ev(s, "SHUT", menu);
+        return;
+    }
+
+    /* v33：快门关菜单过渡期（约 320ms，覆盖原生 ViewSettingMenu 关闭动画）。
+     * 保持覆盖层隐藏 + 原生菜单压在屏外，避免下一帧又在关闭途中重画新菜单/闪回老菜单。*/
+    if (s->exit_hold_until) {
+        if ((int32_t)(now - s->exit_hold_until) < 0) {
+            if (menu) a7c2_hide_old_menu(s, menu, 1);
+            if (!menu || !mode) {
+                s->exit_retries = 0u;
+            } else if (s->exit_retries && (int32_t)(now - s->exit_retry_at) >= 0) {
+                /* 弹出选项抽屉时第一次 MENU 只关抽屉：若原生菜单仍在，再补关一次。
+                 * 与菜单内 MENU 返回同一套逻辑，确保一次快门直接回到拍摄界面。*/
+                if (mode == 2u) {
+                    uint32_t view = find_setting_menu_view(menu);
+                    if (view) push_key_native(s, KEY_MENU_PRESS);
+                    else ((void (*)(uint32_t))MT_POPUP_CANCEL)(menu);
+                } else {
+                    push_key_native(s, KEY_MENU_PRESS);
+                }
+                s->exit_retries--;
+                s->exit_retry_at = now + 140u;
+                if ((int32_t)(now + 220u - s->exit_hold_until) > 0)
+                    s->exit_hold_until = now + 220u;
+            }
+            return;
+        }
+        s->exit_hold_until = 0u;
+        s->exit_retries = 0u;
+    }
+
     /* v30：Play 键：用原生 MENU 干净关闭菜单（不闪老菜单/不卡死），
      * 延时 230ms 再注入原生 Play press 进入回放界面。 */
     if (s->pending_play) {
         s->pending_play = 0u;
+        s->pending_shutter_exit = 0u;
+        s->shutter_rel_seen = 0u;
         s->pending_v = 0; s->pending_h = 0; s->pending_ok = 0u;
         s->pending_menu = 0u; s->pending_fn = 0u;
         s->sub_active = 0u; s->sub_depth = 0u; s->sub_node = 0u;

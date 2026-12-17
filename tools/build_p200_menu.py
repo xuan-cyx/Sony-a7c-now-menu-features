@@ -71,7 +71,8 @@ FLAGS = ("-mthumb -mcpu=cortex-a5 -mfpu=vfpv3-d16 -mfloat-abi=softfp -Os -ffrees
          "-fno-builtin -nostdlib -nostartfiles -fno-stack-protector -fomit-frame-pointer "
          "-Wno-unused-parameter -fpie -fvisibility=hidden").split()
 
-KEYS = ["0x15010041", "0x15010042", "0x15010051", "0x15010052", "0x15010061", "0x15010062",
+KEYS = ["0x15010011", "0x15010012", "0x15010014",
+        "0x15010041", "0x15010042", "0x15010051", "0x15010052", "0x15010061", "0x15010062",
         "0x15010071", "0x15010072", "0x15010081", "0x15010082", "0x15010092", "0x150100a2",
         "0x150100f1", "0x150100f2"]
 

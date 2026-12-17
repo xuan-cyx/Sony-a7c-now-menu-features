@@ -217,6 +217,6 @@ v16 改动：
 - **v27**：撤掉把所有 `0x150100xx` 自定义键吞掉并映射快捷 Fn 的逻辑，只拦截方向/滚轮/OK/MENU，其余按键带 120ms pass 标记原样交还原生 EventQueue。
 - **v28**：运行期 timing pair 改写增加 24B 时序行上下文校验（剔除 HD pair 静态伪命中 0x03E91B38 等）；OpenGate 应用后原生菜单被关闭时定时发送 MENU 重开。新增电影模式热改保护，但误用了 `CmnForUseMultipleViewStatus::getMovieModeStatus()`。
 - **v29**：
-  - 发现 `getMovieModeStatus()` 是菜单项“存在性”标志（与 `getWBExistenceStatus` 同类，读全局状态位 11），不是当前拍摄模式，拍照模式下也返回 1；v28 因此让 OpenGate 永远直接返回 E5 不执行。v29 撤掉该判断，保留 v28 其余安全修复。
+  - v28 测试中 OpenGate 仍未执行，v29 暂时撤掉 `getMovieModeStatus()` 门禁以排除拦截，保留 v28 其余安全修复。**待验证更正**：旧版 `触控实现.md` 记录该函数在机身实测为拍照档 0 / 视频档 1（读全局 bit11），说明它可能是真实电影模式状态而非菜单能力标志；若撤掉后仍不执行，需查 `og_rt_scan` 扫描/E5 等原因，并最终补回可靠的模式门禁。详见 `docs/A7C_FW200_操作逻辑与底层执行链路.md` 6.4 节。
   - 修复显示值为 A7C II 规格（`RAW 32M`、`4K 60`）：原厂动态行值用 `VariantInfoArray` 按机型/设置选文本，旧代码只复制 resid 得到资源表默认变体。新增 `GEN_Label::setVariantInfo`（libObj ELF 0x3E85DC → 调用地址 +1）同步源标签变体数组；按 `VariantInfoArray` 内容签名（vptr + vector 元素 FNV）去重，仅在 rid/变体变化时深拷贝，避免每帧堆分配。
   - 成品：`MenuA7C2_200.mod` 53,576 B，code 52,872 B，bss 81,920 B，hooks=1；sha256 `EF949AD640FC7FE86D9427EF9A1661D380EAEF58BF7F848DA952394513366FF8`；`validate_payload.py` 通过；已写入 `H:\mods\MenuA7C2_200.mod` 并 flush 回读一致。源码备份 `work\menu_a7c2_sfx200_v29.c`，mod 备份 `work\MenuA7C2_200_v29_backup.mod`。

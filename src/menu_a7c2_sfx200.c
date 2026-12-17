@@ -103,6 +103,7 @@
 #define MT_POPUP_CONFIRM    (VU2_REF_BASE + 0x007e2f1bu)      /* 2.00 = 0x15dc8f1b (MTF +0xbcc) */
 #define MT_POPUP_GET_COUNT  (VU2_REF_BASE + 0x007e2f75u)      /* 2.00 = 0x15dc8f75 (MTF +0xbb0) */
 #define MT_FN_EXISTS        (VU2_REF_BASE + 0x004a15d1u)      /* getFnMenuExistenceStatus */
+#define MT_MOVIE_MODE       (VU2_REF_BASE + 0x004a173du)      /* getMovieModeStatus：电影模式热改时序会重启 */
 
 #define CC_REF_BASE         0x17000000u
 #define MT_VT_SETTING_NODE  (CC_REF_BASE + 0x00ea7fd8u)       /* _ZTV18CmnViewSettingNode+8 */
@@ -191,6 +192,7 @@ struct a7c2_timespec {
 };
 
 #include "og_patch200.h"
+#define OG_HD_MAX      8u
 struct a7c2_state {
     uint32_t magic;
     int32_t  attached;
@@ -306,12 +308,12 @@ struct a7c2_state {
     uint32_t og_req_mode;   /* 请求对应的模式 */
     uint32_t og_pend_mode;  /* 两步确认中的目标模式 */
     uint32_t og_hd_n;       /* 运行期 HD24 描述符已记录条数 */
-    uint32_t og_hd_pa[4];   /* 运行期 HD24 描述符物理地址 */
-    uint32_t og_hd_old10[4];
-    uint32_t og_hd_old18[4];
-    uint32_t og_hd_old24[4];
+    uint32_t og_hd_pa[OG_HD_MAX];   /* 运行期 HD24 描述符物理地址 */
+    uint32_t og_hd_old10[OG_HD_MAX];
+    uint32_t og_hd_old18[OG_HD_MAX];
+    uint32_t og_hd_old24[OG_HD_MAX];
     uint32_t og_hd_pair_n;  /* 运行期 HD24 timing pair 已记录条数 */
-    uint32_t og_hd_pair_pa[4];
+    uint32_t og_hd_pair_pa[OG_HD_MAX];
     /* ---- v16: 菜单关闭防抖（原生刷新瞬间 mode 会短暂为 0，避免闪回旧菜单）---- */
     uint32_t close_seen_ms;
     /* ---- v24: 诊断/提示（追加在结构体尾部）---- */
@@ -338,6 +340,9 @@ struct a7c2_state {
     /* ---- v26：Windows 级底层修复（原生菜单位置延迟恢复 / OpenGate 过渡保持）---- */
     uint32_t restore_after_ms;/* 隐藏层后延迟恢复原生菜单位置的时间点（防关闭闪回） */
     uint32_t og_hold_until;   /* OpenGate 应用后强制保持覆盖层的截止时间 */
+    /* ---- v28：OpenGate 安全应用/原生菜单重开 ---- */
+    uint32_t og_reopen_at;    /* 应用后原生菜单若被视频表刷新关掉，定时发 MENU 重开 */
+    uint32_t og_reopen_tries;
 };
 
 _Static_assert(sizeof(struct a7c2_state) <= 81920u, "a7c2_state fits --bss 81920");
@@ -903,6 +908,10 @@ static void a7c2_restore_menu_pos(uint32_t m) {
 static void a7c2_hide_old_menu(volatile struct a7c2_state *s, uint32_t menu, int hide) {
     if (hide) {
         if (menu) {
+            if (!a7c2_menu_obj_valid(menu)) {
+                if (s->hidden_menu == menu) s->hidden_menu = 0u;
+                return;
+            }
             /* 对象变化时先把旧对象恢复到 0，避免旧对象残留 x=-2000 影响后续复用。*/
             if (s->hidden_menu && s->hidden_menu != menu)
                 a7c2_restore_menu_pos(s->hidden_menu);
@@ -2096,7 +2105,6 @@ static const unsigned char OG_HD_PAIR_NEW[8] = {0xC3,0x02,0x00,0x00,0xEE,0x07,0x
 #define OG_HD_TIM_PA   0x03E916D8u
 #define OG_HD_COL_OLD  0x11u
 #define OG_HD_COL_NEW  0x0Eu
-#define OG_HD_MAX      4u
 
 /* mode: 0=预检(只读), 1=写新值, 2=写回旧值 */
 static int og_hd_static(long mem, int mode)
@@ -2169,6 +2177,24 @@ static int og_hd_rt_reapply(volatile struct a7c2_state *s, long mem)
         if (hr_wr_fd(mem, s->og_hd_pair_pa[i], OG_HD_PAIR_NEW, 8u) != 0) return -1;
     }
     return 0;
+}
+
+/* v28：运行期 timing pair 必须连同所在 24B 时序行一起校验，不能只按 8 字节值全局替换。
+ * 静态固件里 HD pair (910,1154) 就存在非 timing 行的伪命中 0x03E91B38；v27 之前会把这类
+ * 无关结构一起改写，正是点 OpenGate 1080p 直接重启的根因之一。*/
+static int og_ntsc_pair_row(const unsigned char *q)
+{
+    if (og_le32(q - 16u) != 0u) return 0;
+    if (og_le32(q - 12u) != 525u) return 0;
+    return og_le32(q - 8u) == 2860u || og_le32(q - 8u) == 2740u;
+}
+
+static int og_hd_pair_row(const unsigned char *q)
+{
+    if (og_le32(q - 16u) != 0u) return 0;
+    if (og_le32(q - 12u) != 455u) return 0;
+    if (og_le32(q - 4u) != 0u) return 0;
+    return og_le32(q - 8u) == 2640u || og_le32(q - 8u) == 3300u;
 }
 
 /* mode: 0=只统计旧值（不改），1=旧->新，2=新->旧；hd=1 同时处理 HD24 别名索引 */
@@ -2252,15 +2278,18 @@ static int og_rt_scan(int mode, int hd, long mem, int *out_t18, int *out_pair, i
                 }
             }
             if (mode == 0) {
-                if (og_match8(q, P_NTSC) || og_match8(q, P_PAL)) np++;
+                if (off >= 16u && og_ntsc_pair_row(q)) {
+                    if (og_match8(q, P_NTSC) || og_match8(q, P_PAL)) np++;
+                    else if (hd && og_hd_pair_row(q) && og_match8(q, OG_HD_PAIR_OLD)) np++;
+                }
             } else if (mode == 1) {
-                if (og_match8(q, P_NTSC)) {
+                if (off >= 16u && og_ntsc_pair_row(q) && og_match8(q, P_NTSC)) {
                     if (hr_wr_fd(mem, base + off, S_NTSC, 8u) != 0) { rc = -1; goto out; }
                     np++;
-                } else if (og_match8(q, P_PAL)) {
+                } else if (off >= 16u && og_ntsc_pair_row(q) && og_match8(q, P_PAL)) {
                     if (hr_wr_fd(mem, base + off, S_PAL, 8u) != 0) { rc = -1; goto out; }
                     np++;
-                } else if (hd && og_match8(q, OG_HD_PAIR_OLD)) {
+                } else if (hd && off >= 16u && og_hd_pair_row(q) && og_match8(q, OG_HD_PAIR_OLD)) {
                     uint32_t idx = s->og_hd_pair_n;
                     if (idx < OG_HD_MAX) {
                         s->og_hd_pair_pa[idx] = base + off;
@@ -3728,12 +3757,29 @@ static void a7c2_tick(void *self) {
         !(menu && s->in_sub == 1u && (uint32_t)(now - s->sub_enter_ms) <= 900u)) {
         /* v26：OpenGate 应用后原生 UI 可能短暂重排，期间保持覆盖层并持续压住原生菜单，
          * 避免跳回老菜单；超时后仍按正常关闭流程处理。*/
+        if (s->visible && s->in_sub == 0 && s->og_reopen_at &&
+            (int32_t)(now - s->og_reopen_at) >= 0) {
+            if (s->og_reopen_tries < 2u) {
+                s->og_reopen_tries++;
+                s->og_reopen_at = now + 450u;
+                if (s->hidden_menu) a7c2_hide_old_menu(s, s->hidden_menu, 1);
+                push_key_native(s, KEY_MENU_PRESS);   /* 重开原生菜单，让新菜单重新接管 */
+                s->og_hold_until = now + 2200u;
+                s->last_mode = 0u;
+            } else {
+                s->og_reopen_at = 0u;
+                s->og_reopen_tries = 0u;
+            }
+            s->close_seen_ms = 0u;
+            return;
+        }
         if (s->visible && s->in_sub == 0 && s->og_hold_until &&
             (int32_t)(now - s->og_hold_until) < 0) {
             if (s->hidden_menu) a7c2_hide_old_menu(s, s->hidden_menu, 1);
             s->close_seen_ms = 0u;
             return;
         }
+        if (s->og_reopen_at) { s->og_reopen_at = 0u; s->og_reopen_tries = 0u; }
         /* v16: 原生菜单刷新/切换动画的瞬间 mode 会短暂为 0。
          * 此时保持覆盖层和旧菜单隐藏 120ms，避免"闪回老菜单"；超过 120ms 才认为真的关了。*/
         if (s->visible && s->in_sub == 0) {
@@ -3765,6 +3811,8 @@ static void a7c2_tick(void *self) {
         return;
     }
     s->close_seen_ms = 0u;
+    s->og_reopen_at = 0u;
+    s->og_reopen_tries = 0u;
 
     /* Zero-flash handoff: wait up to 300ms after ENTER to see if popup opened (stay visible!) or sub-screen opened (hide!) */
     if (s->in_sub == 1) {
@@ -3956,13 +4004,22 @@ static void a7c2_tick(void *self) {
         uint32_t rq = s->og_req;
         uint32_t rm = s->og_req_mode;
         s->og_req = 0u;
+        s->og_reopen_at = 0u;
+        s->og_reopen_tries = 0u;
         /* v26：OpenGate 改写视频表后相机原生 UI 会短暂重排，期间锁住覆盖层，
          * 防止 !mode 分支把屏幕交回老菜单。*/
         s->og_hold_until = now + 2500u;
         s->close_seen_ms = 0u;
         a7c2_hide_old_menu(s, menu, 1);
         if (s->layer) ((unary_fn)FN_LAYER_MOVE_LAST)(s->layer);
-        if (rq == 1u) {
+        /* v28：电影模式下 sensor/encoder 正在使用时序表，热改会直接重启或把菜单踢掉。
+         * 原生逻辑要求先切回拍照模式再开启/关闭 OpenGate（E5=先切拍照）。*/
+        if (((int (*)(void))MT_MOVIE_MODE)()) {
+            s->og_err = 5u;
+            s->og_arm_ms = 0u;
+            s->og_pend_mode = 0u;
+            s->og_hold_until = now + 600u;
+        } else if (rq == 1u) {
             /* v24：超采路线会改写/占用 timing 与 YC 表，导致 OpenGate 预扫找不到原厂 rt_t18（E5）。
              * 开启 OG 前先退回原厂读取路线（不改变当前拍摄模式，仅撤掉超采补丁）。*/
             if (s->k6_on) { (void)k6_apply(0); s->k6_on = 0u; }
@@ -3996,16 +4053,23 @@ static void a7c2_tick(void *self) {
             s->hidden_menu = 0u;
             s->need_rehide = 1u;
             a7c2_hide_old_menu(s, m2, 1);
-        } else if (s->hidden_menu) {
-            a7c2_hide_old_menu(s, s->hidden_menu, 1);
+            if (s->layer) ((unary_fn)FN_LAYER_MOVE_LAST)(s->layer);
         }
-        if (s->layer) ((unary_fn)FN_LAYER_MOVE_LAST)(s->layer);
         s->touching = 0u; s->touch_hit = HIT_NONE; s->touch_cancelled = 0u;
         s->pressed_hit = HIT_NONE;
         s->last_mode = 0u;
         s->cooldown_until = now + 80u;
+        if (!m2) {
+            /* v28：原生菜单被视频表刷新关掉时不要继续使用旧 menu/root 指针；
+             * 保持覆盖层并定时发 MENU 重开原生菜单，让新菜单自动接管显示。*/
+            if (s->hidden_menu) a7c2_hide_old_menu(s, s->hidden_menu, 1);
+            s->og_hold_until = now + 3000u;
+            s->og_reopen_at = now + 260u;
+            s->og_reopen_tries = 0u;
+            return;
+        }
         s->og_hold_until = now + 1200u;
-        if (m2 && m2 != menu) {
+        if (m2 != menu) {
             /* 原生菜单对象已重建：本 tick 不再用旧 menu/root 指针，下一 tick 重新解析。*/
             return;
         }
